@@ -7,6 +7,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 PHISHING_RESISTANT_STRENGTH = "00000000-0000-0000-0000-000000000004"  # built-in "Phishing-resistant MFA"
+NESTED_LOOKUPS = 50  # excluded groups whose nested groups are read (a request each; the caller caches the result)
 
 
 def mfa_policies(graph) -> list[dict[str, Any]]:
@@ -36,9 +37,10 @@ def mfa_policies(graph) -> list[dict[str, Any]]:
 
 
 def ca_exclusion_groups(graph) -> dict[str, dict[str, Any]]:
-    """Groups excluded from ANY enforced Conditional Access policy: {gid: {"name", "policies", "mfa"}}.
+    """Groups excluded from ANY enforced Conditional Access policy: {gid: {"name", "policies", "mfa"[, "via"]}}.
     Adding someone to such a group switches a protection off for them (MFA, blocked countries, compliant
-    device, legacy-auth block ...); "mfa" marks groups that bypass an all-user MFA policy."""
+    device, legacy-auth block ...); "mfa" marks groups that bypass an all-user MFA policy; "via" names the excluded
+    group that a nested group is inside."""
     mfa_ids = {p["id"] for p in mfa_policies(graph) if p["all_users"]}
     out: dict[str, dict[str, Any]] = {}
     for p in graph.get("/v1.0/identity/conditionalAccess/policies").get("value", []):
@@ -49,6 +51,22 @@ def ca_exclusion_groups(graph) -> dict[str, dict[str, Any]]:
             entry = out.setdefault(gid, {"name": group_name(graph, gid), "policies": [], "mfa": False})
             entry["policies"].append(p.get("displayName") or p.get("id"))
             entry["mfa"] = entry["mfa"] or p.get("id") in mfa_ids
+    # A group inside an excluded group is excluded as well (its members are the outer group's members): adding
+    # someone to it switches the same protection off. "via": the excluded group it is in.
+    for gid, entry in list(out.items())[:NESTED_LOOKUPS]:
+        try:
+            inner = list(graph.get_all(f"/v1.0/groups/{gid}/transitiveMembers/microsoft.graph.group",
+                                       {"$select": "id,displayName"}, max_pages=5))
+        except Exception as exc:  # noqa: BLE001 - the group itself stays watched
+            log.info("Groups inside exclusion group %s not readable: %s", gid, exc)
+            continue
+        for g in inner:
+            if not g.get("id") or not str(g.get("@odata.type") or "group").lower().endswith("group"):
+                continue
+            nested = out.setdefault(g["id"], {"name": g.get("displayName") or g["id"], "policies": [], "mfa": False,
+                                              "via": entry["name"]})
+            nested["policies"] += [p for p in entry["policies"] if p not in nested["policies"]]
+            nested["mfa"] = nested["mfa"] or entry["mfa"]
     return out
 
 

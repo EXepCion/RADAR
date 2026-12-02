@@ -95,6 +95,10 @@ class Finding:
     #: keys of earlier findings this one takes the place of (one alert for what used to be several): their open
     #: alerts leave the reminders and stay in the history, naming this one
     supersedes: list[str] = field(default_factory=list)
+    #: each evidence row is a decision of its own (an audit log entry, identified by its "Audit ID"): a row the alert
+    #: did not hold when it was dismissed or snoozed brings it back. Not for sign-ins: the same activity goes on all
+    #: day, and only a worse finding brings such an alert back.
+    new_entries_reopen: bool = False
 
 
 class PluginState:

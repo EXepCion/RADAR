@@ -23,7 +23,7 @@ you have an idea for a check, please [open an issue](https://github.com/EXepCion
 ## What it does
 
 - **Watches sign-ins** (every 10 minutes): password spray, brute force, password guessing from rotating addresses,
-  MFA fatigue, MFA prompts a user reported as not theirs, waves of unusual sign-ins across several accounts, a
+  slow password sprays spread thin across the tenant, MFA fatigue, MFA prompts a user reported as not theirs, waves of unusual sign-ins across several accounts, a
   correct password stopped by MFA, session token theft and AiTM phishing, impossible travel, sign-ins
   from new countries (by hand and in the background), legacy protocols, device-code sign-ins, risky sign-ins flagged
   by Entra, accounts excluded from MFA, break-glass and disabled accounts, apps signing in with their own secrets.
@@ -228,18 +228,33 @@ There is no telemetry. RADAR talks to:
 | Microsoft (sign-in service and Microsoft Graph) | the sign-in and the queries that read your tenant's logs and directory. The sign-in token is sent to `graph.microsoft.com` only. | - |
 | RIPEstat (`stat.ripe.net`) | the number of a network (AS number) that sign-ins came from and RADAR does not know yet, to get the network's registered name. No address, no account, nothing else. | `lookup_asn_names: false` in the settings file |
 | GitHub (`api.github.com`) | once a day: "what is the latest release of RADAR?" (see below) | *Settings > Appearance and start* |
+| GitHub (`github.com`, `githubusercontent.com`) | only when **you** choose *Update now*: the download of that release's installer and its list of checksums (see below) | do not choose it |
 | AbuseIPDB, ipinfo.io, Microsoft's admin portals | only when **you** click such a link in an alert: your browser opens the page, with the IP address or network number in the address. | do not click |
 
 ## New versions
 
 Once a day RADAR asks GitHub for the latest release of RADAR (one request to `api.github.com`; nothing about you
-or your tenant is in it). When a newer version exists, a notification says so - a click on it opens the release
-page in your browser - and the tray menu shows "New version ... available" until you have updated. Switch the
+or your tenant is in it). When a newer version exists, a notification says so - a click on it asks whether to
+update now - and the tray menu shows "New version ... available" until you have updated. Switch the
 check off under *Settings > Appearance and start*; *Look now* on the same page checks at once.
 
-RADAR does not update itself. The release files are not code-signed, and a program that downloads and runs
-unsigned programs on its own would be a weak spot in a security tool. To update, download the new installer and
-run it; it replaces the program and keeps your settings and data.
+RADAR never updates by itself: nothing is downloaded or installed until you choose *Update now* (in that
+question, or on the same settings page). Then RADAR
+
+1. downloads the installer of that release from GitHub - from the address of the release, nowhere else,
+2. checks it: its size and its SHA-256 must be the ones GitHub publishes for the release, and the release's
+   `SHA256SUMS.txt` must say the same. If anything differs, the file is deleted and nothing is installed,
+3. closes, lets the installer replace the program, and starts again. Your settings and data are kept, and
+   *Start with Windows* stays as you set it. An open live map loses its connection: close and reopen it.
+
+If the installation does not complete, the version you had starts again and says so; what the installer did is
+in `update-setup.log` in the log folder. If the installer cannot even be started, RADAR starts again and says
+that. Choosing Exit while the download runs stops it: nothing is installed.
+
+The release files are not code-signed. The check proves that the file is the one published for that release on
+GitHub and arrived unchanged - not more than that. If you want to check a release yourself first, download it by
+hand, check it as described under [Install](#install) (`gh attestation verify` also confirms which build made
+the file) and run the installer; it replaces the program just the same. The portable copy does not update itself: its notification opens the release page.
 
 ## Writing your own check (plugin)
 

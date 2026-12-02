@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from PIL import ImageTk
 
-from .. import APP_DISPLAY_NAME, audio, buildinfo, incidents, paths, startup
+from .. import APP_DISPLAY_NAME, audio, buildinfo, incidents, paths, startup, updater
 from .. import quiet as quiet_rules
 from ..plugin_api import Severity
 from . import icons, theme
@@ -549,7 +549,7 @@ class MainWindow:
                 return
             self._sub_frames[sub].grid(row=0, column=0, sticky="nsew")
         self._sub_frames[sub].tkraise()
-        self._update_version()
+        self.refresh_version()
 
     def _rebuild_sub(self, sub: str) -> None:
         """Throw a settings page away and build it again (after Save / Discard in an embedded editor)."""
@@ -665,23 +665,51 @@ class MainWindow:
                     lambda: cfg.set("general", "open_main_at_start",
                                     value=not bool(cfg.get("general", "open_main_at_start", default=False))))
         rows.group("New versions")
+        installed = updater.installable()  # (the portable copy and a run from source only get the link)
         rows.switch("Check for new versions", "Once a day RADAR asks GitHub for the latest release. Nothing is downloaded or "
-                    "installed by itself.", lambda: app.check_updates, app.toggle_check_updates)
+                    + ("installed until you click Update now." if installed else "installed by itself."),
+                    lambda: app.check_updates, app.toggle_check_updates)
         controls, _n, self.version_row = rows.row(f"{APP_DISPLAY_NAME} {buildinfo.full_version()}", self._version_text())
         rows.button(controls, "Open the releases page", app.open_update_page)
         rows.button(controls, "Look now", app.look_for_update)
+        self.update_row = self.update_button = None
+        if installed:
+            # A row of its own (beside the two buttons above, a third left the texts too little room at 150 % on a
+            # small screen). Always there, pressable only when there is something to install; its one line says how
+            # far an update is - every text of it fits on that line, so nothing here moves when the state changes
+            controls, _n, self.update_row = rows.row("Install the newer version", self._update_text())
+            self.update_button = rows.button(controls, "Update now", app.offer_update, accent=True)
+        self.refresh_version()
 
     def _version_text(self) -> str:
         newer = getattr(self.app.updates, "available", None)
         return f"Version {newer.version} is available." if newer is not None else "No newer version is known."
 
-    def _update_version(self) -> None:
+    def _update_text(self) -> str:
+        status = str(getattr(self.app, "update_status", "") or "")
+        if status:  # Update now is going on
+            return status
+        newer = getattr(self.app.updates, "available", None)
+        if newer is not None and bool(getattr(self.app, "can_update_now", lambda: False)()):
+            return f"Version {newer.version} can be installed."
+        return "Nothing to install."
+
+    def refresh_version(self) -> None:
+        """The version under the settings list and the rows of Settings > New versions (Tk thread)."""
         try:
             newer = getattr(self.app.updates, "available", None)
-            self.version_label.configure(text=f"{APP_DISPLAY_NAME} {buildinfo.full_version()}"
-                                         + (f"\n{newer.version} is available" if newer is not None else ""))
+            if getattr(self, "version_label", None) is not None:
+                self.version_label.configure(text=f"{APP_DISPLAY_NAME} {buildinfo.full_version()}"
+                                             + (f"\n{newer.version} is available" if newer is not None else ""))
             if getattr(self, "version_row", None) is not None and self.version_row.winfo_exists():
                 self.version_row.configure(text=self._version_text())
+            if getattr(self, "update_row", None) is not None and self.update_row.winfo_exists():
+                self.update_row.configure(text=self._update_text())
+            button = getattr(self, "update_button", None)
+            if button is not None and button.winfo_exists():
+                ready = bool(getattr(self.app, "update_ready", lambda: False)())
+                button.state(["!disabled"] if ready else ["disabled"])
+                theme.button_cursor(button)
         except tk.TclError:
             pass
 

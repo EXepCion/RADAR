@@ -14,7 +14,7 @@ from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from . import APP_DISPLAY_NAME, __version__, audio, correlation, disk, incidents, paths, startup
+from . import APP_DISPLAY_NAME, __version__, audio, correlation, disk, incidents, paths, startup, updater
 from . import quiet as quiet_rules
 from .alerts import Alert, AlertCenter
 from . import tenant
@@ -86,6 +86,11 @@ class App:
             enabled=lambda: not self.demo and bool(self.cfg.get("general", "check_for_updates", default=True)),
             notified=lambda: str(self.cfg.get("general", "update_notified", default="") or ""),
             remember=lambda version: self.cfg.set("general", "update_notified", value=version))
+        self._update_lock = threading.Lock()
+        self._updating = False        # Update now is downloading / handing over: not a second time
+        self._asking_update = False   # its question is open
+        self.update_status = ""       # what Settings > New versions shows meanwhile ("" = nothing going on)
+        self.pending_install: tuple[Any, str] | None = None  # (checked installer, version): started once run() is over
         self.disk = disk.Watch(
             read=self.disk_status, enabled=lambda: not self.demo and self.remind_disk,
             since=lambda: str(self.store.kv_get("radar", "disk_suspended_since", "") or ""),
@@ -117,6 +122,7 @@ class App:
         self.tray = Tray(self)
         self.tray.start()
         if not self.demo:
+            self.tell_update_outcome()  # (an update started by Update now: did it go through?)
             self._background(self.settle_after_update, name="settle")  # (reads the local history only)
             self._background(self.sign_in_quietly, name="sign-in")
             self.scheduler.start()
@@ -152,6 +158,18 @@ class App:
                 self.take_map_requests()
             except Exception:
                 log.exception("Map requests failed")
+        self._run_queued()
+        if not self.stop_event.is_set():
+            if self.root is not None:
+                self.root.after(150, self._pump)
+            return
+        # RADAR is closing - quit() may be running on another thread at this moment. This is the last turn: what it
+        # queued after the queue above was empty runs now, and the loop ends whatever was queued
+        self._run_queued()
+        if self.root is not None:
+            self.root.quit()
+
+    def _run_queued(self) -> None:
         while True:
             try:
                 fn, args = self._ui_queue.get_nowait()
@@ -161,8 +179,6 @@ class App:
                 fn(*args)
             except Exception:
                 log.exception("UI task failed")
-        if not self.stop_event.is_set() and self.root is not None:
-            self.root.after(150, self._pump)
 
     def _background(self, fn: Callable[..., Any], *args: Any, name: str = "worker") -> None:
         def runner() -> None:
@@ -183,12 +199,14 @@ class App:
             log.debug("No sign-in at start: %s", exc)
 
     def quit(self) -> None:
+        """End RADAR (any thread). The end of the main loop is queued before stop_event says that RADAR stops: a
+        _pump that sees stop_event set stops rescheduling itself, and must find it."""
+        if self.root is not None:
+            self.ui_call(self.root.quit)
         self.stop_event.set()
         self.scheduler.wake()
         if self.tray:
             self.tray.stop()
-        if self.root is not None:
-            self.ui_call(self.root.quit)
 
     # ======================================================== scheduling
     @property
@@ -394,12 +412,15 @@ class App:
         self.deliver(plugin_id, findings)
         self.plugins.delivered(plugin_id)  # the findings are stored: now the plugin moves its bookmarks
         self._unfinished.pop(plugin_id, None)
+        from . import linkify
+
         left = self.plugins.incomplete(plugin_id)
         failing = self.plugins.failing(plugin_id)
         if left:
             self._report_problem(
                 f"incomplete:{plugin_id}", f"{rt.plugin.name}: not everything could be judged",
-                "; ".join(left)[:600] + ". What was read is kept and judged again by every scan until this works.",
+                linkify.cut_list(left, 600, "; ")
+                + ". What was read is kept and judged again by every scan until this works.",
                 "Nothing is lost meanwhile. If this stays, the log (RADAR > Settings > About) says more.", [])
         elif failing:
             # a check that failed scan after scan: the scans go on without it. Said once (the same reminder as "not
@@ -408,7 +429,8 @@ class App:
             if self.alerts.raise_system(
                     f"incomplete:{plugin_id}",
                     f"{rt.plugin.name}: {'a check keeps' if one else f'{len(failing)} checks keep'} failing",
-                    "; ".join(failing)[:600] + f". {'It' if one else 'They'} failed in several scans in a row, so RADAR "
+                    linkify.cut_list(failing, 600, "; ")
+                    + f". {'It' if one else 'They'} failed in several scans in a row, so RADAR "
                     f"now judges without {'it' if one else 'them'}: everything else is checked as usual. "
                     f"{'It is' if one else 'They are'} tried again with every scan; this reminder goes when "
                     f"{'it works' if one else 'they work'} again.",
@@ -1450,26 +1472,29 @@ class App:
         self.quit()
 
     # ------------------------------------------------------------ new version
+    UPDATE_DOWNLOADING = "Downloading {} %"
+    UPDATE_CHECKING = "Checking the download"
+    UPDATE_INSTALLING = "Installing - RADAR closes and starts again"
+
     def check_for_update(self, by_hand: bool = False) -> None:
         """Ask GitHub for the latest release (on the calling thread). A newer one is announced once with a
-        notification - a click on it opens the release page - and stays in the tray menu."""
+        notification - a click on it offers the update (or opens the release page) - and stays in the tray menu."""
         release = self.updates.check()
         self._refresh_tray()
+        self.ui_call(self._show_update_status)  # Settings > New versions, if it is open
         if release is not None and self.tray:
-            self.tray.notify(f"RADAR {release.version} is available (you have {__version__}). "
-                             f"Click here to open the release page.", on_click=self.open_update_page)
+            self._announce_update(release)
         elif by_hand and self.tray:
             newer = self.updates.available
             if newer is not None:
-                self.tray.notify(f"RADAR {newer.version} is available (you have {__version__}). "
-                                 f"Click here to open the release page.", on_click=self.open_update_page)
+                self._announce_update(newer)
             elif not self.check_updates:
                 self.tray.notify("The check for new versions is switched off (Settings).")
             else:
                 self.tray.notify(f"RADAR {__version__} is the current version - or GitHub could not be reached.")
 
     def look_for_update(self) -> None:
-        """Tray > Settings > Advanced > Look for a new version now."""
+        """Settings > Appearance and start > New versions > Look now."""
         self._background(lambda: self.check_for_update(by_hand=True), name="update-check")
 
     def open_update_page(self) -> None:
@@ -1478,14 +1503,183 @@ class App:
         release = self.updates.available
         webbrowser.open(release.url if release else updates.RELEASES_PAGE)
 
+    def _announce_update(self, release: Any) -> None:
+        if self.can_update_now():
+            self.tray.notify(f"RADAR {release.version} is available (you have {__version__}). Click here to update.",
+                             on_click=self.offer_update)
+        else:
+            self.tray.notify(f"RADAR {release.version} is available (you have {__version__}). "
+                             f"Click here to open the release page.", on_click=self.open_update_page)
+
+    def can_update_now(self) -> bool:
+        """Can Update now install the newer release that is known? Otherwise the link leads to the release page."""
+        return self._can_install(self.updates.available)
+
+    def _can_install(self, release: Any) -> bool:
+        """Only the installed program, only a release with its installer and a published checksum, never the demo."""
+        return not self.demo and release is not None and release.installable and updater.installable()
+
+    def update_ready(self) -> bool:
+        """Settings > New versions: can its Update now button be pressed right now?"""
+        return self.can_update_now() and not self._updating
+
+    def offer_update(self) -> None:
+        """The notification, the tray line and Settings > Update now (any thread): ask, then update. A release that
+        cannot be installed from here: the release page, as before."""
+        self.ui_call(self._ask_update)
+
+    def _ask_update(self) -> None:
+        if not self.can_update_now():
+            self.open_update_page()
+            return
+        if self._updating or self._asking_update:  # one question, one update: the one going on is shown
+            if self._updating:
+                self.show_main("settings", "appearance")
+            return
+        self._asking_update = True
+        release = self.updates.available  # the one the question names is the one installed, whatever a check finds
+
+        def ask() -> None:
+            from .ui import confirm
+
+            main = getattr(self, "_main", None)
+            parent = main.top if main is not None and main.exists() else None
+            try:
+                yes = confirm.ask(
+                    self.root, parent, f"Update RADAR to {release.version}?",
+                    [f"RADAR {release.version}, {release.setup_size / (1024 * 1024):.1f} MB (you have {__version__}).",
+                     "RADAR downloads the installer from GitHub and checks it against the checksum published for "
+                     "this release.",
+                     "Then RADAR closes, the new version is installed, and RADAR starts again. Your settings and data "
+                     "stay.",
+                     "An open live map loses its connection and must be opened again."],
+                    "If the download does not match the checksum, nothing is installed.", yes="Update now", no="Later")
+            finally:
+                self._asking_update = False
+            if not yes or self.start_update(release):
+                return
+            if self._updating:  # (one is going on after all: that one is shown)
+                self.show_main("settings", "appearance")
+            elif self.tray:
+                self.tray.notify(f"RADAR {release.version} can no longer be installed from here; nothing was "
+                                 f"downloaded. Click here for the release page.", on_click=self.open_update_page)
+        # (after this turn of the UI queue, not inside it: the queue keeps going while the question waits)
+        self.root.after(0, ask)
+
+    def start_update(self, release: Any) -> bool:
+        """Download and check ``release``'s installer - the one the question named -, then close: the installer is
+        started once RADAR has stopped (pending_install, see __main__.after_run) and starts RADAR again. Asked first
+        (offer_update). False when nothing was started - one is going on, or this release cannot be installed."""
+        if not self._can_install(release):
+            return False
+        with self._update_lock:
+            if self._updating:
+                return False
+            self._updating = True
+        self._set_update_status(self.UPDATE_DOWNLOADING.format(0))
+        self.show_main("settings", "appearance")  # where the progress is shown
+        self._background(self._run_update, release, name="update")
+        return True
+
+    def _run_update(self, release: Any) -> None:
+        log.info("Update to %s: downloading %s (%d bytes) from GitHub", release.version, release.setup_name,
+                 release.setup_size)
+        shown = [-1]
+
+        def progress(done: int, total: int) -> None:
+            if self.stop_event.is_set():  # Exit was chosen meanwhile: no more is downloaded into a closing program
+                raise updater.Cancelled("RADAR is closing; nothing was installed.")
+            percent = 100 if done >= total else min(99, done * 100 // max(1, total))
+            if percent != shown[0]:  # (a line for each percent, not for each piece)
+                shown[0] = percent
+                self._set_update_status(self.UPDATE_CHECKING if percent == 100
+                                        else self.UPDATE_DOWNLOADING.format(percent))
+        try:
+            setup = updater.download(release, progress=progress)
+        except updater.Cancelled:
+            self._update_stopped(release)
+            return
+        except updater.UpdateError as exc:
+            self._update_failed(release, str(exc))
+            return
+        except Exception:  # noqa: BLE001 - whatever it was: RADAR keeps running, the update can be tried again
+            log.exception("Update to %s failed", release.version)
+            self._update_failed(release, "The update could not be completed; nothing was installed.")
+            return
+        if self.stop_event.is_set():  # Exit while the last piece came in: an Exit installs nothing
+            updater.clean_up()
+            self._update_stopped(release)
+            return
+        log.info("Update to %s: the download matches the published checksum; RADAR closes and then starts the "
+                 "installer, which starts RADAR again", release.version)
+        # Started only once the main loop has ended (__main__.after_run): the loop does not end while a question is
+        # open, and the installer waits for RADAR to be gone for a minute only
+        self.pending_install = (setup, release.version)
+        self._set_update_status(self.UPDATE_INSTALLING)
+        self.quit()
+
+    def _update_failed(self, release: Any, message: str) -> None:
+        log.warning("Update to %s did not happen: %s", release.version, message)
+        with self._update_lock:
+            self._updating = False
+        self._set_update_status("")
+        if self.tray:
+            self.tray.notify(message)
+
+    def _update_stopped(self, release: Any) -> None:
+        """Exit was chosen while the download ran: nothing is installed, and RADAR is closing - nothing to tell."""
+        log.info("Update to %s: stopped, RADAR is closing; nothing was installed", release.version)
+        with self._update_lock:
+            self._updating = False
+        self.update_status = ""
+
+    def _set_update_status(self, text: str) -> None:
+        self.update_status = text
+        self.ui_call(self._show_update_status)
+
+    def _show_update_status(self) -> None:
+        """Settings > New versions follows (Tk thread)."""
+        main = getattr(self, "_main", None)
+        if main is not None and main.exists():
+            main.refresh_version()
+
+    def tell_update_outcome(self) -> None:
+        """At start: how an update started with Update now went (told once). Leftover downloads are removed."""
+        try:
+            outcome, version = updater.take_outcome()
+        except Exception:  # noqa: BLE001 - never in the way of a start
+            log.exception("The outcome of the last update could not be read")
+            return
+        if outcome == updater.UPDATED:
+            log.info("Update: RADAR was updated to %s", version)
+            if self.tray:
+                self.tray.notify(f"RADAR was updated to {version}.")
+        elif outcome == updater.NOT_COMPLETED:
+            log.warning("Update: the update to %s did not complete, still %s (see logs\\%s)", version, __version__,
+                        updater.SETUP_LOG)
+            if self.tray:
+                self.tray.notify(f"The update to RADAR {version} did not complete; this is still {__version__}. The "
+                                 f"installer's log, {updater.SETUP_LOG}, is in the logs folder (Settings > Advanced > "
+                                 f"Data folder). Click here for the release page.", on_click=self.open_update_page)
+        elif outcome == updater.NOT_STARTED:
+            log.warning("Update: the installer of %s could not be started, still %s", version, __version__)
+            if self.tray:
+                self.tray.notify(f"The update to RADAR {version} did not happen: the installer could not be started. "
+                                 f"This is still {__version__}; nothing was installed. Click here for the release "
+                                 f"page.", on_click=self.open_update_page)
+        if outcome:  # the installer that just ran may still hold its file: removed a little later
+            self._background(lambda: self.stop_event.wait(120) or updater.clean_up(), name="update-clean-up")
+
     @property
     def check_updates(self) -> bool:
         return bool(self.cfg.get("general", "check_for_updates", default=True))
 
     def toggle_check_updates(self) -> None:
         self.cfg.set("general", "check_for_updates", value=not self.check_updates)
-        if not self.check_updates:
+        if not self.check_updates:  # what was known is forgotten - also where it is shown
             self.updates.available = None
+            self._refresh_tray()
+            self.ui_call(self._show_update_status)
 
     # ------------------------------------------------------ disk encryption
     def disk_status(self) -> disk.Status:

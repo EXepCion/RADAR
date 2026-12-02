@@ -132,7 +132,7 @@ def test_tray_menu_layout():
         alerts=SimpleNamespace(count_active=lambda: 3, count_unseen=lambda: 1), status_line=lambda: "Last scan 12:00",
         paused=False, updates=SimpleNamespace(available=None))
     opened = []
-    for name in ("show_reminders_from_tray", "show_map", "scan_now", "toggle_pause", "quit", "open_update_page"):
+    for name in ("show_reminders_from_tray", "show_map", "scan_now", "toggle_pause", "quit", "offer_update"):
         setattr(app, name, lambda *a: None)
     app.show_main = lambda *a: opened.append(a)
     tray = Tray(app)

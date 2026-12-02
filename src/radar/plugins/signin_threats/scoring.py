@@ -6,8 +6,9 @@ Score -> severity: <25 Info (logged, no pop-up), <45 Low, <70 Medium, >=70 High.
 """
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from ... import timefmt
@@ -50,9 +51,40 @@ FAMILIAR_AFTER_HOURS = 12
 UNVOUCHED_AFTER_DAYS = 14
 LABEL_UNKNOWN_DEVICE = "unknown device"
 
+# What the account knows - its provider, its kind of browser, its Authenticator, the VPNs it uses, a provider its
+# colleagues use - takes its points off in full only when something an attacker cannot copy or choose ties the sign-in
+# to the account (Assessor.own_place): an office network, a device of its own, an address it used before or one its own
+# device signs in from at the time. Without that only these are taken off: a residential or mobile proxy is sold by
+# provider and city, any VPN will do, a phishing proxy passes the person's browser string on, and behind a phishing page
+# or in a flood of prompts the person approves on their own phone. Most sign-ins of a person at home come from a /24 the
+# account has used for days; a phone on mobile data (changing /24s and /64s) or a line that was given an address from
+# another block has none - it is for them that a little is still taken off: by far most such sign-ins are the person.
+UNANCHORED_HABITUAL_NETWORK = -5      # in full: -15
+UNANCHORED_USUAL_NETWORK = -5         # in full: -10
+UNANCHORED_COLLEAGUES_NETWORK = -5    # in full: -10
+UNANCHORED_VPN_HABIT = -5             # in full: -10
+UNANCHORED_KNOWN_CLIENT = -5          # in full: -10
+UNANCHORED_USUAL_AUTHENTICATOR = 0    # in full: -10
+NOT_TIED = "nothing ties this"        # how a reason says that it was cut for want of an anchor (see _label)
+_RENTED = " - but nothing ties this address to the account: a provider can be rented"
+OWN_DEVICE_NEARBY = timedelta(hours=2)  # a device of the account's own on the same network this close: its place
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_FOREVER = datetime.max.replace(tzinfo=timezone.utc)
+
 
 def severity_for(score: int) -> Severity:
     return next((sev for limit, sev in THRESHOLDS if score >= limit), Severity.INFO)
+
+
+def subnet(ip: str) -> str:
+    """The network an address belongs to when asking whether the account used it before: IPv4 by its /24 (a home or
+    office line, a provider handing out addresses from one block), IPv6 by its /64 (privacy addresses rotate inside
+    it). Not more: a /24 is not something an attacker can pick to order."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    return str(ipaddress.ip_network(f"{ip}/{24 if addr.version == 4 else 64}", strict=False))
 
 
 @dataclass
@@ -241,6 +273,67 @@ class Assessor:
     def known_device(self, s: SignIn) -> bool:
         return bool(s.device_id) and s.device_id in self.devices(s)
 
+    def authenticators(self, s: SignIn, before: datetime | None = None) -> set[str]:
+        """The Authenticator installations that approved the account's MFA before ``before`` - by default before
+        familiar_before(s): the user's usual ones at the time of ``s``. (Whose phone approved, not who holds the
+        session: behind a phishing proxy the person approves too.)"""
+        cut = before or self.familiar_before(s)
+        return self._cached(("umfadev", s.user_id, cut), lambda: self.rc.history.user_profile(s.user_id, "mfadev", cut))
+
+    # ----------------------------------------- what ties a sign-in to the account
+    def own_place(self, s: SignIn, before: datetime | None = None) -> str:
+        """What makes the sign-in the account's own, in words ('' when nothing does): an office network, a device of its
+        own (long in use, or company-managed), an address of its own (own_address). Never the network alone."""
+        if self.rc.trusted(s):
+            return self.rc.trusted_label(s)
+        if self.known_device(s) or s.corp_device:
+            return f"the account's own device {s.device_name or s.device_id[:8]}"
+        return self.own_address(s, before)
+
+    def own_address(self, s: SignIn, before: datetime | None = None) -> str:
+        """What makes the sign-in's address the account's own, in words ('' when nothing does). Only what an attacker
+        cannot simply choose counts: the account used that address (its /24, see subnet) before ``before`` - by default
+        longer ago than a device needs to count as its own (familiar_before): a sign-in the attacker made from there
+        minutes ago vouches for nothing - or one of the account's own devices signs in from it around that time
+        (OWN_DEVICE_NEARBY). The network alone is not enough: anybody can rent an address with the person's provider
+        (a residential proxy). What the account did per /24 is read once per account (the assessor asks this for every
+        sign-in it judges)."""
+        if not (s.ip and s.user_id):
+            return ""
+        net = subnet(s.ip)
+        first = self._cached(("snfirst", s.user_id, net), lambda: self._subnet_first_use(s.user_id, net))
+        if first is not None and first < (before or self.familiar_before(s)):
+            return f"an address the account used before ({net})"
+        start, end = s.created - OWN_DEVICE_NEARBY, s.created + OWN_DEVICE_NEARBY
+        for o, begin, last in self._subnet_devices(s.user_id).get(net, ()):
+            # (a device identity comes from the device's own key: a stolen cookie or a copied browser string has none)
+            if begin <= end and last >= start and (o.device_id in self.devices(s) or o.corp_device):
+                return f"the account's own device {o.device_name or o.device_id[:8]} signs in from that network at the time"
+        return ""
+
+    def _subnet_first_use(self, user_id: str, net: str) -> datetime | None:
+        """When the account first used an address in ``net`` (the 30-day profile); None: never."""
+        h = self.rc.history
+
+        def by_subnet() -> dict[str, list[str]]:
+            out: dict[str, list[str]] = {}
+            for ip in h.user_profile(user_id, "ip", _FOREVER):
+                out.setdefault(subnet(ip), []).append(ip)
+            return out
+        ips = self._cached(("uipnets", user_id), by_subnet).get(net, ())
+        return min((t for t in (h.first_use(user_id, "ip", ip) for ip in ips) if t is not None), default=None)
+
+    def _subnet_devices(self, user_id: str) -> dict[str, list]:
+        """The account's devices with an identity per /24 (/64) they were active in: (first sign-in of the run, begin,
+        end), from the activity record - read once per account."""
+        def find() -> dict[str, list]:
+            out: dict[str, list] = {}
+            for o, begin, end, _n in self.rc.history.activity(_EPOCH, _FOREVER, user_id):
+                if o.device_id and o.ip:
+                    out.setdefault(subnet(o.ip), []).append((o, begin, end))
+            return out
+        return self._cached(("udevnets", user_id), find)
+
     @staticmethod
     def _span(delta: timedelta) -> str:
         minutes = delta.total_seconds() / 60
@@ -252,19 +345,28 @@ class Assessor:
                floor_reason: str = "") -> Assessment:
         """``covers``: what the base reason already says and counts, so it is not counted a second time - "flow"
         (device code / ROPC), "password_only", "risk_rating" (Entra's rating is the base: the detections it is
-        made of are named, not added) and "device_identity" (a device that is just being registered has none).
+        made of are named, not added), "device_identity" (a device that is just being registered has none) and
+        "client" (the rule weighs the kind of client itself).
         ``office``: (points, why) in place of the usual -30 for a corporate network, where being in the office says
         little about this sign-in. ``floor``: never rated lower; ``floor_reason`` says why when that applies."""
         rc, h = self.rc, self.rc.history
         f: list[Factor] = [Factor(base, base_reason)]
         f.extend(extra or [])
         acct = rc.accounts.get(s.user_id) if rc.accounts else None
-        if acct:
-            f.extend(self.account_factors(acct, s))
+        f.extend(self.account_factors(acct, s, breakglass=self.is_breakglass(acct, s.upn)))
 
         # --- network
         net = self.network(s)
         trusted = rc.trusted(s) or (s.asn in self.trusted_asns)
+        # what ties the sign-in to the account (own_place): whether what the account knows counts in full or only
+        # its UNANCHORED_* share - looked up the first time it matters, most sign-ins earn no such discount at all
+        tie: list[str] = []
+
+        def tied() -> str:
+            if not tie:
+                tie.append(LABEL_CORPORATE if trusted else self.own_place(s))
+            return tie[0]
+
         if trusted:
             name = rc.trusted_label(s) if rc.trusted(s) else f"trusted network AS{s.asn}"
             f.append(Factor(office[0], f"Corporate network: {name} - {office[1]}") if office
@@ -287,20 +389,32 @@ class Assessor:
         if anonymous and s.user_id and not (acct and acct.mfa_excluded):  # no excuses for password-only accounts
             vpn_days = self._cached(("vdays", s.user_id, s.created.date()), lambda: h.user_anon_days(s.user_id, s.created))
             if vpn_days >= HABIT_MIN_VPN_DAYS:
-                f.append(Factor(-10, f"User regularly signs in through VPNs ({vpn_days} earlier days in 30)"))
+                text = f"User regularly signs in through VPNs ({vpn_days} earlier days in 30)"
+                f.append(Factor(-10, text) if tied() else Factor(
+                    UNANCHORED_VPN_HABIT, f"{text} - but nothing ties this address to the account: anybody can sign "
+                                          f"in through a VPN"))
         if s.asn and not trusted:
             stats = self.network_stats(s)
             habitual = bool(stats and stats[0] <= s.created - timedelta(days=HABIT_MIN_DAYS)
                             and stats[1] >= HABIT_MIN_SIGNINS and s.asn in self.asns(s))
-            if habitual:
-                f.append(Factor(-15, f"Habitual network of the user ({self.asn_label(s.asn)}: {stats[1]} sign-ins "
-                                     f"since {stats[0].astimezone():%d.%m.})"))
+            if acct and acct.mfa_excluded and (habitual or s.asn in self.asns(s)):
+                # the password alone signs this account in: whoever has it can take an address on the same network
+                # (a cloud, a VPN, a big home provider) - the network vouches for nothing here; the account's own
+                # addresses are what mfa_exempt_watch holds it to
+                f.append(Factor(0, f"{self.asn_label(s.asn)} is a network this account uses - no discount: the "
+                                   f"password alone signs it in, from any address there"))
+            elif habitual:
+                text = f"Habitual network of the user ({self.asn_label(s.asn)}: {stats[1]} sign-ins since " \
+                       f"{stats[0].astimezone():%d.%m.})"
+                f.append(Factor(-15, text) if tied() else Factor(UNANCHORED_HABITUAL_NETWORK, text + _RENTED))
             elif s.asn in self.asns(s):
-                f.append(Factor(-10, f"User's usual network ({self.asn_label(s.asn)})"))
+                text = f"User's usual network ({self.asn_label(s.asn)})"
+                f.append(Factor(-10, text) if tied() else Factor(UNANCHORED_USUAL_NETWORK, text + _RENTED))
             else:
                 peers = self.colleagues(s, net)
                 if peers >= 3:
-                    f.append(Factor(-10, f"Network {self.asn_label(s.asn)} also used by {peers} colleagues"))
+                    text = f"Network {self.asn_label(s.asn)} also used by {peers} colleagues"
+                    f.append(Factor(-10, text) if tied() else Factor(UNANCHORED_COLLEAGUES_NETWORK, text + _RENTED))
                 elif peers == 0:
                     f.append(Factor(10, f"Network {self.asn_label(s.asn)} never seen in the tenant"))
 
@@ -343,21 +457,30 @@ class Assessor:
                 f.append(Factor(0, "No device identity (normal for this account)"))
             else:
                 f.append(Factor(5, "No device identity (unregistered device or anonymous browser)"))
-        if s.client and not (s.device_id and s.corp_device):
+        if s.client and not (s.device_id and s.corp_device) and "client" not in covers:
             # unmanaged devices: the same OS + browser family the user already used is a weak "same person" signal
             clients = self._cached(("ucli", s.user_id, s.created),
                                    lambda: h.user_clients(s.user_id, self.familiar_before(s)))
             if s.client in clients:
-                f.append(Factor(-10, f"Known client of the user ({s.client.replace('|', ', ')})"))
+                text = f"Known client of the user ({s.client.replace('|', ', ')})"
+                f.append(Factor(-10, text) if tied() else Factor(
+                    UNANCHORED_KNOWN_CLIENT, f"{text} - counts for little: nothing ties this sign-in to the account, "
+                                             f"and a phishing proxy or a stolen cookie brings the person's own "
+                                             f"browser string along"))
             elif clients:
                 f.append(Factor(5, f"Client never used by this user ({s.client.replace('|', ', ')})"))
 
         # --- which Authenticator approved the MFA (only meaningful when the sign-in succeeded)
         if s.success and s.mfa_device_id and s.user_id:
-            approvers = self._cached(("umfadev", s.user_id, s.created),
-                                     lambda: h.user_profile(s.user_id, "mfadev", self.familiar_before(s)))
+            approvers = self.authenticators(s)
             if s.mfa_device_id in approvers:
-                f.append(Factor(-10, "MFA approved on the user's usual Authenticator device"))
+                # (whose phone approved, not who holds the session: behind a phishing proxy the person approves too)
+                text = "MFA approved on the user's usual Authenticator device"
+                f.append(Factor(-10, text) if tied() else Factor(
+                    UNANCHORED_USUAL_AUTHENTICATOR,
+                    f"{text} - {'not counted' if not UNANCHORED_USUAL_AUTHENTICATOR else 'counts for little'}: "
+                    f"nothing ties this sign-in to the account, and behind a phishing page or in a flood of prompts "
+                    f"the person approves on their own phone too"))
             elif approvers:
                 f.append(Factor(20, "MFA approved on an Authenticator device this user never used before "
                                     f"({s.mfa_device_os or 'unknown OS'}) - newly registered by someone else?"))
@@ -398,12 +521,22 @@ class Assessor:
 
         return s.success or s.error_code == rules.MFA_DENIED_CODE or rules.password_proven(s)
 
+    def is_breakglass(self, acct, upn: str = "") -> bool:
+        """An emergency access account: by its group (breakglass_groups, in the copy of the accounts) or by the name
+        patterns of the settings (breakglass_accounts) - also one the copy does not know yet."""
+        names = getattr(self.rc, "breakglass", None)
+        return bool(acct and acct.breakglass) or (names is not None and any(
+            n and n in names for n in (upn, acct.upn if acct else "")))
+
     @staticmethod
-    def account_factors(acct, s: SignIn) -> list[Factor]:
-        """Account context: raises impact / strictness, never a blanket discount for an account type."""
+    def account_factors(acct, s: SignIn, breakglass: bool = False) -> list[Factor]:
+        """Account context: raises impact / strictness, never a blanket discount for an account type. ``breakglass``:
+        an emergency account by the name patterns of the settings (is_breakglass); ``acct`` may then be None."""
         out = []
-        if acct.breakglass:
+        if breakglass or (acct and acct.breakglass):
             out.append(Factor(20, "Break-glass (emergency access) account - should not be used in normal operation"))
+        if acct is None:
+            return out
         if acct.mfa_excluded:
             out.append(Factor(15, "Account can sign in without MFA: " + "; ".join(acct.mfa_excluded[:2])))
         elif acct.mfa_gap:
@@ -413,7 +546,9 @@ class Assessor:
             out.append(Factor(20, "Highly privileged account (" + ", ".join(roles[:3]) + ")"))
         elif acct.privileged_tier == 1:
             out.append(Factor(10, "Admin account (" + ", ".join(roles[:3]) + ")"))
-        if not acct.enabled:
+        # disabled at the moment of the sign-in - not merely now: from the copy of the accounts, the audit watch's
+        # "Account enabled/disabled" since and Entra's last answer (AccountInfo.state_at); not known: nothing said
+        if acct.disabled_at(s.created):
             out.append(Factor(30, "Account is disabled - a successful sign-in should be impossible") if s.success
                        else Factor(0, "Account is disabled (attempts cannot succeed)"))
         return out
@@ -424,8 +559,10 @@ class Assessor:
         if trusted:
             return LABEL_CORPORATE
         if net or "anonymizedipaddress" in texts or "vpn/proxy switch" in texts:
-            return LABEL_HABITUAL_VPN if ("habitual network" in texts or "regularly signs in through vpns" in texts) \
-                else LABEL_VPN
+            # (only a habit something ties to the account: the label tells the reader "known pattern")
+            habit = any(("habitual network" in t or "regularly signs in through vpns" in t) and NOT_TIED not in t
+                        for t in (x.text.lower() for x in factors))
+            return LABEL_HABITUAL_VPN if habit else LABEL_VPN
         if s.device_id and ("known device" in texts or s.corp_device):
             return LABEL_TRAVEL
         if not s.device_id or "device not seen before" in texts or "device first used by this account" in texts \

@@ -42,7 +42,7 @@ CORE_DEFAULTS: dict[str, Any] = {
         "times_zoned": False,       # the alerts stored before times named their zone were brought up to date
         "report_seen": "",          # the figures of the MFA exposure report when RADAR > Reports was last opened
         "open_main_at_start": False,  # open the main window when RADAR starts (off: only the tray icon)
-        "check_for_updates": True,   # once a day: is there a newer release on GitHub? (tells, never downloads)
+        "check_for_updates": True,   # once a day: is there a newer release on GitHub? (tells; downloads only on Update now)
         "update_notified": "",       # the version the notification was last shown for
         "remind_disk_not_encrypted": True,  # a reminder when the disk RADAR keeps its data on is not encrypted (radar.disk)
         "allowed_user_plugins": [],  # files in the plugins folder that may be loaded (tray menu > Plugins asks)

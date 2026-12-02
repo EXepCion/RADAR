@@ -7,9 +7,9 @@ import json
 from datetime import datetime, timedelta
 from typing import Any, Iterator
 
-from ... import tenant_settings
+from ... import account_events, linkify, tenant_settings
 from ...graph import GraphError, page_cut
-from ...plugin_api import Finding, Plugin, PluginContext, Rule, StagedState
+from ...plugin_api import Finding, OperationCancelled, Plugin, PluginContext, Rule, StagedState
 from . import apps, enrolment, indicators, netintel, overview, registrations, rules
 from .accounts import AccountDirectory, sync_directory
 from .asnames import AsnNameResolver
@@ -19,6 +19,9 @@ from .rules import RULES, RuleContext
 
 ENROLMENT_STATE = "enrolments"  # sign-ins of the enrolment service: proven ones, and those still waiting
 REGISTRATION_STATE = "registrations"  # sign-ins to the registration service still waiting for their audit entry
+# ... and what was known of those the scans judged (the device registered, a Windows Hello key - or nothing), kept for a
+# re-run of the rules (reevaluate), which asks no audit log: registrations.remember
+REGISTRATION_OUTCOMES = "registration_outcomes"
 
 EVENT_TYPES = ("interactiveUser", "nonInteractiveUser", "servicePrincipal", "managedIdentity")
 
@@ -26,6 +29,14 @@ EVENT_TYPES = ("interactiveUser", "nonInteractiveUser", "servicePrincipal", "man
 DATA_AS_OF = "data_as_of"  # state key: start of the last complete scan
 RULE_FAILURES = "rule_failures"  # state key: rule id -> scans in a row the rule failed in
 RULE_GIVE_UP = 3  # ... from this many on, a scan is complete without it (it is still tried, and the user is told)
+# accounts the copy calls disabled that are checked with Entra in one scan before a rule says so (one request each);
+# should there ever be more, the rest are judged by the copy, as before
+RECHECK_MAX = 20
+# state key: sign-ins after the copy of the accounts was read for which it is not known yet whether the account was
+# enabled at that moment (Entra says enabled, the audit log does not say since when yet - see _recheck_disabled):
+# {"copy": when that copy was read, "signins": {account id: [sign-in as JSON, ...]}} - at most WAIT_MAX per account
+DISABLED_UNKNOWN = "disabled_unknown"
+WAIT_MAX = 50
 
 
 class SignInThreatsPlugin(Plugin):
@@ -68,6 +79,9 @@ class SignInThreatsPlugin(Plugin):
         "risky_signin": {"min_risk_level": "medium", "include_remediated": True, "include_failed": False},
         "password_spray": {"window_minutes": 60, "min_distinct_users": 5},
         "distributed_attack": {"window_hours": 72, "min_failures": 8, "min_distinct_ips": 6},
+        # wrong passwords from addresses foreign to their accounts (not put right from there minutes later), counted
+        # across the tenant within window_hours - or from one network nobody here signs in from; 0 = that count is off
+        "slow_spray": {"window_hours": 24, "min_accounts": 10, "network_min_accounts": 5},
         "brute_force": {"window_minutes": 60, "min_failures": 10},
         "mfa_fatigue": {"window_minutes": 60, "min_denials": 3},
         "impossible_travel": {"min_distance_km": 500, "max_speed_kmh": 900, "lookback_hours": 24,
@@ -78,10 +92,11 @@ class SignInThreatsPlugin(Plugin):
         # app_server_min_accounts: an application (not Microsoft's own) that signs in for this many accounts from
         # one cloud / hosting network is its own server there, not a device abroad (0 = never assume that)
         "new_country_background": {"min_baseline_signins": 5, "app_server_min_accounts": 3},
-        # a sign-in by hand from a network, address, device and client the account never used, in a known country
+        # a sign-in by hand from an address and device the account never used, in a known country
         "unfamiliar_signin": {"min_history_days": 7},
-        # an admin role switched on (PIM), judged by where the account signed in from in the minutes before
-        "role_activation": {"lookback_hours": 24, "minutes_before": 90},
+        # an admin role switched on (PIM), judged by where the account signed in from in the minutes before - by the
+        # address the audit log names, when it names one; wait_minutes: how long the sign-in from it may take to arrive
+        "role_activation": {"lookback_hours": 24, "minutes_before": 90, "wait_minutes": 60},
         # a disabled account refused this often within the window is reported once a week
         "account_state": {"disabled_attempts_window_hours": 3, "disabled_attempts_min": 10},
         "legacy_auth": {"allowed_users": []},
@@ -146,7 +161,7 @@ class SignInThreatsPlugin(Plugin):
         findings = self._scan(inner, judged, apps_seen)
         if ctx.incomplete:
             ctx.log.warning("The scan could not judge everything (%s): nothing is ticked off, the next scan judges it again",
-                            "; ".join(ctx.incomplete)[:300])
+                            linkify.cut_list(ctx.incomplete, 300, "; "))
             return findings
         path = ctx.data_dir / "signins.db"
 
@@ -192,9 +207,15 @@ class SignInThreatsPlugin(Plugin):
                 new.extend(fresh)
             self._refresh_incomplete(ctx, history, now)
             report_off = self._report_setting(ctx, now, force=full) == tenant_settings.OFF
+            # where this scan reads the audit log from (the bookmark moves only once the findings are delivered): what
+            # it reads there is judged however old it is - the last scan may have been on Friday
+            changes_from = self._audit_read_from(ctx)
             self._ingest_changes(ctx, history, now, reports=ctx.rule_enabled("mfa_report") and not report_off)
+            if history.rerated:
+                ctx.log.info("%d sign-in(s) Entra ID Protection rated riskier after they were read: judged again",
+                             history.rerated)
             # what is judged: everything stored and not judged yet - this scan's new sign-ins, and what a scan
-            # before this one stored and did not get to (it was stopped, it failed)
+            # before this one stored and did not get to (it was stopped, it failed), or rated riskier since
             keys, new = history.pending()
             judged.extend(keys)
 
@@ -210,8 +231,14 @@ class SignInThreatsPlugin(Plugin):
                                    accounts=accounts, excluded=set(settled.excluded) | named.hold)
             rc.learning = frozenset(learning)
             rc.enrolments = settled.records
-            rc.registrations = named.matches
-            findings: list[Finding] = []
+            # (with what earlier scans settled: an alert about a day's registrations names the devices of all of them)
+            rc.registrations = {**self._kept_registrations(ctx), **named.matches}
+            self._keep_registrations(ctx, rc, now)
+            rc.changes_read_from = changes_from
+            # an account the copy calls disabled may have been enabled since the copy was read (one it calls enabled,
+            # disabled): worked out, and asked, before the rules say so - what is learned goes into the copy the rules
+            # use. What waited in an earlier scan for that and is known now comes first.
+            findings: list[Finding] = self._recheck_disabled(ctx, accounts, rc)
             before = ctx.state.get(RULE_FAILURES)
             failures = {k: int(v) for k, v in before.items() if ctx.rule_enabled(k)} if isinstance(before, dict) else {}
             for rule in RULES:
@@ -231,12 +258,12 @@ class SignInThreatsPlugin(Plugin):
             if failures != (before if isinstance(before, dict) else {}):
                 ctx.state.set(RULE_FAILURES, failures)
             if ctx.failing:
-                ctx.log.warning("Judged without what keeps failing: %s", "; ".join(ctx.failing)[:300])
+                ctx.log.warning("Judged without what keeps failing: %s", linkify.cut_list(ctx.failing, 300, "; "))
             try:  # what these findings prove about attacker addresses is remembered and used from here on
                 marked = indicators.apply(rc, findings, reuse=ctx.rule_enabled("hostile_reuse"))
                 if marked:
                     ctx.log.info("%d attacker address(es) remembered: %s", len({m.value for m in marked}),
-                                 ", ".join(sorted({f"{m.value} ({m.source})" for m in marked}))[:300])
+                                 linkify.cut_list(sorted({f"{m.value} ({m.source})" for m in marked}), 300))
             except Exception:
                 ctx.log.exception("Attacker addresses could not be worked out")
             findings = rules.fold_same_signin(findings)  # one sign-in, one alert
@@ -447,6 +474,18 @@ class SignInThreatsPlugin(Plugin):
         if freed:
             ctx.log.info("Sign-in history compacted: %.0f MB given back", freed / 1e6)
 
+    # what _ingest_changes reads again before its bookmark (audit entries arrive late)
+    AUDIT_REREAD = timedelta(minutes=60)
+
+    def _audit_read_from(self, ctx: PluginContext) -> datetime | None:
+        """Where the audit log is read from in this scan: the bookmark of the last delivered scan, less what is read
+        again. None on the first scan (it reads the whole baseline: the rules keep to their own windows)."""
+        mark = ctx.state.get("checkpoint:changes")
+        try:
+            return parse_time(mark) - self.AUDIT_REREAD if mark else None
+        except (TypeError, ValueError):
+            return None
+
     # ------------------------------------------------------- log entries
     def fetch_entry(self, ctx: PluginContext, evidence_row: dict[str, str]) -> dict[str, Any] | None:
         """The full Graph sign-in record behind an evidence row.
@@ -538,7 +577,8 @@ class SignInThreatsPlugin(Plugin):
                       "activityDisplayName eq 'Add Windows Hello for Business credential' or "
                       "activityDisplayName eq 'Delete passwordless phone sign-in credential')")
 
-    # An eligible admin role switched on (see the role_activation rule).
+    # An eligible admin role switched on (see the role_activation rule). PIM for Groups logs the activation of a
+    # group's membership or ownership with the same words (category GroupManagement): it is read with it.
     ROLE_FILTER = "activityDisplayName eq 'Add member to role completed (PIM activation)'"
 
     def _report_setting(self, ctx: PluginContext, now: datetime, force: bool = False) -> str:
@@ -664,8 +704,8 @@ class SignInThreatsPlugin(Plugin):
             except Exception as exc:  # never let this block the scan
                 ctx.log.debug("Re-reading sign-in %s failed: %s", s.id, exc)
                 continue
-            if raw:
-                history.add([SignIn.from_graph(raw, s.event_type)])
+            if raw:  # (a risk rating Entra added meanwhile has the sign-in judged again: see SignInHistory.add)
+                history.add([SignIn.from_graph(raw, s.event_type)], unjudged=True)
         if rows:
             ctx.log.info("Re-read %d incomplete sign-in record(s), %d completed by Entra since", len(rows),
                          history.enriched - before)
@@ -714,6 +754,30 @@ class SignInThreatsPlugin(Plugin):
             ctx.log.exception("Device registrations could not be matched with the audit log")
             return registrations.Outcome()
 
+    @staticmethod
+    def _kept_registrations(ctx: PluginContext) -> dict[str, "registrations.Match"]:
+        """What the scans settled about sign-ins to the registration service and kept: sign-in id -> what it was."""
+        if not ctx.rule_enabled("sensitive_app"):
+            return {}
+        return {i: m for i, m in registrations.recall(ctx.state.get(REGISTRATION_OUTCOMES)).items() if m is not None}
+
+    @staticmethod
+    def _keep_registrations(ctx: PluginContext, rc: RuleContext, now: datetime) -> None:
+        """Keep what is known of the sign-ins to the registration service this scan judges - also that nothing is - for
+        a re-run of the rules (reevaluate): it asks no audit log, and the new device's own sign-in, a background one,
+        is gone after a few hours. What is older than registrations.KEEP goes."""
+        if not ctx.rule_enabled("sensitive_app"):
+            return
+        state = ctx.state.get(REGISTRATION_OUTCOMES)
+        state = state if isinstance(state, dict) else {}
+        try:
+            kept = registrations.remember(state, rc.new, rules.registration_outcomes(rc), now)
+        except Exception:  # never let this stop the scan (a re-run then leaves those alerts as they are)
+            ctx.log.exception("What was known of the device registrations could not be kept")
+            return
+        if kept != state:
+            ctx.state.set(REGISTRATION_OUTCOMES, kept)
+
     # -------------------------------------------------------- enrolments
     def _settle_enrolments(self, ctx: PluginContext, history: SignInHistory, new: list[SignIn],
                            now: datetime) -> "enrolment.Outcome":
@@ -757,7 +821,8 @@ class SignInThreatsPlugin(Plugin):
 
     # ---------------------------------------------------------- rescore
     def reevaluate(self, ctx: PluginContext, hours: int) -> list[Finding]:
-        """Run the enabled rules again over the stored history of the last ``hours`` (no Graph calls)."""
+        """Run the enabled rules again over the stored history of the last ``hours`` (no Graph calls) - with what the
+        scans learned from Graph about those sign-ins and kept, never with less."""
         s = ctx.settings
         history = SignInHistory(ctx.data_dir / "signins.db")
         try:
@@ -767,9 +832,20 @@ class SignInThreatsPlugin(Plugin):
             resolver = AsnNameResolver(ctx.state, enabled=bool(scoring.get("lookup_asn_names", True)))
             known = ctx.state.get(ENROLMENT_STATE) if ctx.rule_enabled(enrolment.RULE_ID) else None
             known = known if isinstance(known, dict) else {}
+            # sign-ins to the registration service still waiting for their audit entry: no rule sees them, as in a scan
+            waiting = ctx.state.get(REGISTRATION_STATE) if ctx.rule_enabled("sensitive_app") else None
+            waiting = waiting if isinstance(waiting, dict) else {}
             rc = RuleContext.build(recent, history, s, now, enabled_rules=ctx.enabled_rules, asn_resolver=resolver,
                                    accounts=AccountDirectory.load(ctx.data_dir / "accounts.json"),
-                                   excluded=set(known.get("explained") or {}) | set(known.get("held") or {}))
+                                   excluded=set(known.get("explained") or {}) | set(known.get("held") or {}) | set(waiting))
+            # (everything of those hours is "new" here: the time-window rules keep to their own windows - what they
+            # would reach back to has lost its background sign-ins by now and would be judged on less than it was)
+            rc.rerun = True
+            # what the scans settled about the sign-ins to the registration service: those are judged with it, the
+            # others (judged before it was kept) not at all - their alerts stay as the scan left them
+            kept = registrations.recall(ctx.state.get(REGISTRATION_OUTCOMES)) if ctx.rule_enabled("sensitive_app") else {}
+            rc.registrations = {i: m for i, m in kept.items() if m is not None}
+            rc.settled_registrations = frozenset(kept)
             findings: list[Finding] = []
             for rule in RULES:
                 if ctx.rule_enabled(rule.meta.id):
@@ -914,6 +990,142 @@ class SignInThreatsPlugin(Plugin):
             ctx.log.warning("Account sync failed (%s); using the snapshot from %s", exc, directory.synced_at)
             self._account_sync_error = str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__
             return directory
+
+    def _recheck_disabled(self, ctx: PluginContext, accounts: AccountDirectory, rc: RuleContext) -> list[Finding]:
+        """Make sure an account is disabled before a rule says so - and say what could not be said before.
+
+        The copy of the accounts is read every ``account_sync_hours``: an account enabled in the meantime (a shared
+        account taken into use again, somebody back from leave) would otherwise "sign in while disabled" with every
+        sign-in until the next read, and one disabled in the meantime sign in unnoticed. Whether an account was
+        disabled at a moment is worked out from the copy, the audit watch's "Account enabled" / "Account disabled" since
+        and what Entra said when it was asked (AccountInfo.state_at - the same for every reader of the copy).
+
+        Accused - a successful sign-in at a moment that calls disabled, among what is judged now - an account is asked
+        about again, unless Entra's last answer about it came after that sign-in already: one request each, at most
+        RECHECK_MAX in a scan. The answer goes into the copy (with the name Entra has now) and decides with the rest.
+
+        Entra says enabled and the "Account enabled" is not on file (yet - the audit log comes minutes to an hour late;
+        or the audit watch is off): nobody knows since when, so nothing is said - and nothing is forgotten. Those
+        sign-ins wait (state DISABLED_UNKNOWN). Once the event is on file, a later scan places them without asking Entra
+        again; what was a disabled account's comes back from here as that rule's findings, first of this scan's.
+
+        Entra does not answer (throttled, no network: each request waits through its retries): after the first such
+        request none is sent in this scan - the copy and the audit watch's events decide. Never fails the scan."""
+        if not accounts.synced_at or not accounts.accounts:
+            return []
+        accounts.learn(account_events.load(AccountDirectory.events_path(ctx.data_dir / "accounts.json")))
+        copy = accounts.synced_at.isoformat()
+        kept = ctx.state.get(DISABLED_UNKNOWN)
+        waiting: list[SignIn] = []
+        if isinstance(kept, dict) and kept.get("copy") == copy:   # (a new copy: before it, nothing is said - see disabled_at)
+            there = {s.id for s in rc.new}
+            for rows in (kept.get("signins") or {}).values():
+                for row in rows if isinstance(rows, list) else ():
+                    try:
+                        s = SignIn.from_json(row)
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if s.id not in there:
+                        waiting.append(s)
+            waiting = rc.keep(waiting)
+        looked = sorted((s for s in rc.new + waiting if s.success and accounts.get(s.user_id)
+                         and s.created > accounts.synced_at), key=lambda s: s.created)
+        ask: list[str] = []
+        for s in looked:
+            acct = accounts.get(s.user_id)
+            if acct.user_id not in ask and accounts.disabled_at(acct, s.created) \
+                    and (acct.checked is None or s.created > acct.checked[0]):
+                ask.append(acct.user_id)
+        if len(ask) > RECHECK_MAX:
+            ctx.log.warning("%d accounts signed in while disabled by the copy of %s and the audit log: %d are checked "
+                            "with Entra, the others are judged by those", len(ask), timefmt.stamp(accounts.synced_at),
+                            RECHECK_MAX)
+        changed, answered = False, set()
+        for n, user_id in enumerate(ask[:RECHECK_MAX]):
+            ctx.check_cancelled()
+            acct = accounts.get(user_id)
+            if not enrolment.GUID.match(user_id):  # (an id goes into the address asked: nothing else does)
+                continue
+            try:
+                user = ctx.graph.get(f"/v1.0/users/{user_id}",
+                                     {"$select": "id,accountEnabled,userPrincipalName,displayName"}) or {}
+                if not isinstance(user.get("accountEnabled"), bool):
+                    raise ValueError("the answer does not say whether the account is enabled")
+            except OperationCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - throttled, no network ...: the copy and the account events decide
+                why = str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__
+                if isinstance(exc, GraphError) and exc.status == 404:   # (gone since the copy was read: this one only)
+                    ctx.log.warning("%s is not in Entra any more (%s): judged by the copy of %s and the audit log",
+                                    acct.upn, why, timefmt.stamp(accounts.synced_at))
+                    continue
+                left = len(ask[:RECHECK_MAX]) - n - 1
+                ctx.log.warning("%s could not be checked with Entra (%s): it%s is judged by the copy of %s and the audit "
+                                "log; Entra is not asked again in this scan", acct.upn, why,
+                                f" and {left} more account(s)" if left else "", timefmt.stamp(accounts.synced_at))
+                break
+            if user.get("userPrincipalName"):  # (renamed since the copy was read: the copy shows the old name)
+                acct.upn = str(user["userPrincipalName"]).lower()
+            if user.get("displayName"):
+                acct.display_name = str(user["displayName"])
+            was = acct.enabled
+            acct.learned(user["accountEnabled"], ctx.now())
+            answered.add(user_id)
+            changed = True
+            if user["accountEnabled"]:
+                again = acct.enabled_again
+                ctx.log.info("%s is enabled (%s)%s", acct.upn,
+                             "the copy of %s said disabled" % timefmt.stamp(accounts.synced_at) if not was
+                             else "enabled again since the audit log says it was disabled",
+                             f": since {timefmt.stamp(again)}, by the audit log" if again
+                             else "; the audit log does not say since when (yet) - what signed in before Entra said so "
+                                  "waits for it")
+            else:
+                ctx.log.info("%s is disabled (checked with Entra)", acct.upn)
+        # not asked (or no answer): what the copy and the events say last is the state now - for the windows and the map
+        for user_id in dict.fromkeys(s.user_id for s in looked):
+            acct = accounts.get(user_id)
+            if user_id not in answered and acct.latest != acct.enabled:
+                acct.learned(acct.latest)
+                changed = True
+                ctx.log.info("%s is %s by the audit log since the copy of %s was read", acct.upn,
+                             "enabled" if acct.enabled else "disabled", timefmt.stamp(accounts.synced_at))
+        # what waited and is known now: a disabled account's sign-ins are said (the rest is let go); what is still
+        # not known keeps waiting - the earliest WAIT_MAX of an account (the likeliest to be from while it was disabled)
+        late = [s for s in waiting if accounts.disabled_at(accounts.get(s.user_id), s.created)]
+        still: dict[str, list[SignIn]] = {}
+        for s in rc.new + waiting:
+            if s.success and accounts.unknown_at(accounts.get(s.user_id), s.created):
+                still.setdefault(s.user_id, []).append(s)
+        findings: list[Finding] = []
+        if late and ctx.rule_enabled("account_state"):
+            try:
+                findings = rules.account_state(RuleContext.build(
+                    late, rc.history, rc.settings, rc.now, enabled_rules=rc.enabled_rules, asn_resolver=rc.asn_resolver,
+                    accounts=accounts))
+                ctx.log.info("%d sign-in(s) that waited turned out to be from while the account was disabled (%s)",
+                             len(late), linkify.cut_list(sorted({s.who for s in late}), 200))
+            except Exception:  # (they wait on: the next scan tries again)
+                ctx.log.exception("Sign-ins that waited could not be judged")
+                for s in late:
+                    still.setdefault(s.user_id, []).append(s)
+        judged_now = {x.id for x in rc.new}
+        new = sum(1 for items in still.values() for s in items if s.id in judged_now)
+        if new:
+            ctx.log.info("%d sign-in(s) of %s wait: Entra says the account is enabled, the audit log does not say since "
+                         "when yet", new, linkify.cut_list(sorted({accounts.get(u).upn for u in still}), 200))
+        rows = {u: [s.to_json() for s in sorted(items, key=lambda s: s.created)[:WAIT_MAX]] for u, items in still.items()} \
+            if ctx.rule_enabled("account_state") else {}
+        if rows:
+            ctx.state.set(DISABLED_UNKNOWN, {"copy": copy, "signins": rows})
+        elif kept is not None:
+            ctx.state.delete(DISABLED_UNKNOWN)
+        if changed:  # later scans, a re-run of the rules, the windows and the live map see it too
+            try:
+                accounts.save(ctx.data_dir / "accounts.json")
+            except OSError as exc:  # (the file stayed in use): this scan uses it all the same
+                ctx.log.warning("Accounts checked again, but not saved (%s): the next scan checks them again", exc)
+        return findings
 
     def _seed_patterns(self, ctx: PluginContext, history: SignInHistory, accounts: AccountDirectory,
                        now: datetime) -> set[str]:

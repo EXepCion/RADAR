@@ -9,11 +9,14 @@ A registered device that the directory then shows as managed and as coming from 
 (Windows Autopilot, Apple's automated enrolment) is a company device being set up - no way for an attacker to stay.
 Both the audit entry and that mark take a moment: the sign-in waits for them (at most ``WAIT``) before it is judged.
 
+What a scan settled is kept (:func:`remember`, :func:`recall`): a re-run of the rules over the stored sign-ins asks no
+audit log, and must not judge them on less than the scan did.
+
 Pure logic: the audit log is asked through the callable given to :func:`settle`.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
@@ -24,6 +27,9 @@ REGISTERED, HELLO = "registered", "hello"
 ACTIVITIES = {"register device": REGISTERED, "add windows hello for business credential": HELLO}
 AROUND = timedelta(minutes=5)   # the two logs stamp the same operation seconds apart; minutes of slack
 WAIT = timedelta(minutes=30)    # how long the audit entry and the directory's word on the device are waited for
+# how long what a scan settled is kept: longer than alerts are judged again after an update (App.SETTLE_HOURS), as
+# long as the sign-in history keeps the sign-ins by hand
+KEEP = timedelta(days=30)
 
 
 @dataclass(frozen=True)
@@ -120,4 +126,35 @@ def settle(new: list[SignIn], history: Any, state: dict | None, now: datetime,
         else:
             out.state[signin_id] = s.created.isoformat()
             out.hold.add(signin_id)
+    return out
+
+
+def remember(kept: dict | None, judged: Iterable[SignIn], matches: dict[str, Match], now: datetime) -> dict[str, dict]:
+    """What is kept of the sign-ins to the registration service a scan judged: for each, what was known of it when it
+    was judged (``matches``) - or that nothing was (the audit log said nothing, or could not be read). Added to what
+    earlier scans kept (``kept``); what is older than KEEP is let go."""
+    out: dict[str, dict] = {}
+    for signin_id, entry in (kept or {}).items():
+        try:
+            at = datetime.fromisoformat(str(entry.get("at")))
+        except (AttributeError, TypeError, ValueError):
+            continue  # (what cannot be read was not kept)
+        if now - at < KEEP:
+            out[signin_id] = entry
+    for s in judged:
+        if is_candidate(s):
+            said = matches.get(s.id)
+            out[s.id] = {"at": s.created.isoformat(), **(asdict(said) if said is not None else {})}
+    return out
+
+
+def recall(kept: dict | None) -> dict[str, Match | None]:
+    """What :func:`remember` kept: sign-in id -> what was known of it (None: it was judged knowing nothing)."""
+    out: dict[str, Match | None] = {}
+    for signin_id, entry in (kept or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        out[signin_id] = (Match(kind, str(entry.get("device") or ""), str(entry.get("device_id") or ""),
+                                str(entry.get("proof") or "")) if kind in (REGISTERED, HELLO) else None)
     return out

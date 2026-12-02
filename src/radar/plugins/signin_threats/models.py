@@ -309,6 +309,17 @@ CHANGE_KINDS: dict[str, tuple[int, str]] = {
 REPORT_KIND = "mfa_prompt_reported"
 ROLE_KIND = "role_activated"
 NOT_ACCOUNT_CHANGES = (REPORT_KIND, ROLE_KIND)
+# Changes that give somebody a new way to complete the account's MFA - whoever has the password registers a method of
+# his own, or gets one from a help desk - and how a sign-in "with" it is said
+NEW_MFA: dict[str, str] = {
+    "method_added": "an MFA method registered",
+    "method_changed": "an MFA method changed",
+    "admin_method_added": "an MFA method an admin registered",
+    "admin_method_changed": "an MFA method an admin changed",
+    "mfa_reset": "MFA an admin reset",
+    "tap_issued": "a Temporary Access Pass issued",
+    "device_credential_added": "Windows Hello set up",
+}
 
 
 def _change_kind(activity: str, reason: str) -> str | None:
@@ -383,6 +394,13 @@ class AccountChange:
         if kind == ROLE_KIND:  # the detail is the role's name
             text = next((str(t.get("displayName")) for t in a.get("targetResources") or []
                          if (t.get("type") or "").lower() == "role" and t.get("displayName")), "") or "an admin role"
+            # PIM for Groups logs a group's activation with the same words, the access ("Member" / "Owner") as the
+            # role: the group is what was switched on
+            group = next((str(t.get("displayName")) for t in a.get("targetResources") or []
+                          if (t.get("type") or "").lower() == "group" and t.get("displayName")), "") \
+                if (a.get("category") or "").lower() == "groupmanagement" else ""
+            if group:
+                text = f"{text if text != 'an admin role' else 'Member'} of {group} (group)"
         return cls(id=a["id"], created=parse_time(a["activityDateTime"]), user_id=target["id"], upn=upn, kind=kind,
                    detail=text, actor=actor_upn or app.get("displayName") or "", by_admin=by_admin,
                    actor_ip=user.get("ipAddress") or details.get("ipaddr") or "", app_id=app.get("appId") or "",

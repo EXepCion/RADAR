@@ -1,11 +1,15 @@
-"""Is there a newer RADAR? Asks GitHub once a day for the latest release and says so - nothing is downloaded.
+"""Is there a newer RADAR? Asks GitHub once a day for the latest release and says so. The check downloads nothing.
 
-RADAR does not update itself: the release files are not code-signed, and a program that fetches and runs unsigned
-programs on its own would be a weak spot in a security tool. It tells you (a notification, a line in the tray
-menu); the link opens the release page in the browser, and installing the new version over the old one is up to
-you. The check can be switched off (Settings > Check for new versions, ``general.check_for_updates``).
+It tells you (a notification, a line in the tray menu, Settings > New versions). Nothing is ever downloaded or
+installed by itself. Only when you click Update now does RADAR download that release's installer from GitHub (see
+updater.py), check it against the SHA-256 checksum GitHub publishes for that file and against the release's
+SHA256SUMS.txt, and start it. The release files are not code-signed: the check proves that the file is the one
+GitHub published for that release - not who made it, and not more. The installed program offers Update now; the
+portable copy and a run from source only get the link to the release page. The check can be switched off
+(Settings > Check for new versions, ``general.check_for_updates``).
 
-The only thing sent is the request itself (to api.github.com, with "RADAR/<version>" as the user agent).
+The daily check sends only the request itself (to api.github.com, with "RADAR/<version>" as the user agent). The
+same reply names the installer, its size and its checksum: no second request.
 """
 from __future__ import annotations
 
@@ -28,8 +32,38 @@ RETRY_AFTER = 3600           # after a check that failed (no network, GitHub bus
 
 @dataclass(frozen=True)
 class Release:
-    version: str   # "1.2.0"
-    url: str       # its page on GitHub
+    version: str            # "1.2.0"
+    url: str                # its page on GitHub
+    setup_name: str = ""    # "RADAR-1.2.0-setup.exe", when the release has it with a checksum
+    setup_size: int = 0     # its size in bytes, as GitHub published it
+    setup_sha256: str = ""  # its SHA-256 (64 hex digits, lower case), as GitHub published it
+
+    @property
+    def installable(self) -> bool:
+        """Can Update now install this release? Only with its installer and a well-formed checksum; otherwise it is
+        announced all the same and the link leads to the release page."""
+        return (self.setup_name == installer_name(self.version) and self.setup_size > 0
+                and bool(re.fullmatch(r"[0-9a-f]{64}", self.setup_sha256)))
+
+
+def installer_name(version: str) -> str:
+    """The file name of a release's installer (as packaging/radar.iss names it)."""
+    return f"RADAR-{version}-setup.exe"
+
+
+def _installer(assets: Any, version: str) -> tuple[str, int, str]:
+    """(name, size, sha256) of the release's installer from the ``assets`` of the reply, or ("", 0, "") when it is
+    not there or its size or checksum is missing or malformed."""
+    name = installer_name(version)
+    for item in assets if isinstance(assets, list) else []:
+        if not isinstance(item, dict) or item.get("name") != name:
+            continue
+        size, digest = item.get("size"), str(item.get("digest") or "").strip().lower()
+        m = re.fullmatch(r"sha256:([0-9a-f]{64})", digest)
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0 and m:
+            return name, size, m.group(1)
+        return "", 0, ""
+    return "", 0, ""
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -66,7 +100,8 @@ def latest_release(get: Callable[..., Any] | None = None, timeout: float = 10) -
     if not parse_version(version) or data.get("draft") or data.get("prerelease"):
         return None
     url = str(data.get("html_url") or "")
-    return Release(version, url if url.startswith("https://github.com/") else RELEASES_PAGE)
+    return Release(version, url if url.startswith("https://github.com/") else RELEASES_PAGE,
+                   *_installer(data.get("assets"), version))
 
 
 class UpdateChecker:

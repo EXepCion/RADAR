@@ -31,7 +31,7 @@ class FakeGraph:
             "/v1.0/groups/g-admins/transitiveMembers": [{"@odata.type": "#microsoft.graph.user", "id": "u-admin"}],
             "/v1.0/users": [
                 {"id": "u-scanner", "userPrincipalName": "scan-device@contoso.com", "displayName": "Scanner",
-                 "accountEnabled": True, "lastPasswordChangeDateTime": "2022-08-16T11:45:59Z",
+                 "accountEnabled": True, "lastPasswordChangeDateTime": "2022-03-01T09:00:00Z",
                  "signInActivity": {"lastSuccessfulSignInDateTime": "2026-11-09T08:00:00Z"}},
                 {"id": "u-joan", "userPrincipalName": "joan.blank@contoso.com", "displayName": "Joan Blank",
                  "accountEnabled": True, "lastPasswordChangeDateTime": "2026-01-01T00:00:00Z"},
@@ -116,10 +116,11 @@ def test_mfa_excluded_account_deviation_is_high(history):
     assert out[0].fields["Account"] == "scan-device@contoso.com"
 
 
-def test_new_ip_in_known_network_alone_is_low_but_reported(history):
+def test_new_ip_in_known_network_alone_is_medium_not_high(history):
     history.add([make_signin(-60 * 24 * d, **SCANNER) for d in range(1, 20)])
     out = rules.mfa_exempt_watch(ctx(history, [make_signin(0, **{**SCANNER, "ip": "198.51.100.178"})]))
-    assert len(out) == 1 and out[0].severity == Severity.LOW  # still a reminder, but not an emergency
+    # a reminder, not an emergency - and the network itself takes nothing off: the password alone signs it in
+    assert len(out) == 1 and out[0].severity == Severity.MEDIUM
     assert any("in a network this account already uses" in r for _, r in out[0].factors)
 
 

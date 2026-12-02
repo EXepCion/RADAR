@@ -11,6 +11,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
+from typing import Any, Iterable
 from urllib.parse import quote
 
 PORTAL = "https://portal.azure.com/#view/"
@@ -69,6 +70,26 @@ HIDDEN_PREFIX = "_"
 #: the id of the device named in the same fields / row (several devices can share a name)
 DEVICE_ID_FIELD = "_Device ID"
 _NOT_NAMES = {"", "-", "unknown", "(blank)", "none", "n/a", "all users", "one user", "yes", "no"}
+_REST = re.compile(r"\.\.\. \(\+\d+ more\)")  # the end of a list cut_list shortened: no name
+
+
+def cut_list(items: Iterable[Any], limit: int, sep: str = ", ") -> str:
+    """``items`` joined by ``sep`` in at most ``limit`` characters: as many WHOLE items as fit, and what is left out
+    counted at the end - "a@contoso.com, b@contoso.com, ... (+3 more)". A list cut at a fixed number of characters
+    ends in the middle of a name, and a name cut short is another name: a link to nobody, or to somebody else. (The
+    first item is shown whole even when it alone is longer.) Not for what is parsed back: that is never shortened."""
+    items = [str(x) for x in items]
+    whole = sep.join(items)
+    if len(whole) <= limit:
+        return whole
+    used = shown = 0
+    for i, item in enumerate(items):
+        length = used + (len(sep) if i else 0) + len(item)
+        if i and length + len(f"{sep}... (+{len(items) - i - 1} more)") > limit:
+            break
+        used, shown = length, i + 1
+    left = len(items) - shown
+    return sep.join(items[:shown]) + (f"{sep}... (+{left} more)" if left else "")
 
 
 def _norm(field: str) -> str:
@@ -94,8 +115,8 @@ def _name_tokens(text: str, kind: str) -> list[Entity]:
         note = _COUNT_NOTE.search(token)
         if note:
             token = token[:note.start()]
-        if token.lower() in _NOT_NAMES or ("@" in token and kind != "alert"):
-            continue  # an address is a user (an alert title may contain one)
+        if token.lower() in _NOT_NAMES or _REST.fullmatch(token) or ("@" in token and kind != "alert"):
+            continue  # an address is a user (an alert title may contain one); "... (+3 more)" is nobody's name
         out.append(Entity(kind, token, start, start + len(token)))
     return out
 

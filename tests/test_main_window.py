@@ -428,3 +428,153 @@ def test_the_search_button_always_leads_to_the_search_field(app, root):  # noqa:
     win.show("incidents")
     win._nav_chosen("search")                        # ... and from another section
     assert focused == [1, 1] and page.stack.winfo_children()[-1] is page.find
+
+
+def revealed(app, root, *where):  # noqa: F811
+    win = app._open_main(*where)
+    end = time.monotonic() + 3
+    while time.monotonic() < end and float(win.top.attributes("-alpha")) < 1.0:   # until the window is revealed
+        root.update()
+    settle(root)
+    assert float(win.top.attributes("-alpha")) == 1.0
+    return win
+
+
+def every(widget):
+    yield widget
+    for child in widget.winfo_children():
+        yield from every(child)
+
+
+def installable_release(version="10.0.15"):
+    from radar.updates import Release
+
+    return Release(version, f"https://github.com/EXepCion/RADAR/releases/tag/v{version}",
+                   f"RADAR-{version}-setup.exe", 41_000_000, "ab" * 32)
+
+
+def _per_monitor_aware():
+    """Windows opened from now on are drawn at their screen's own scaling; returns what puts it back."""
+    import ctypes
+
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        was = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))   # per monitor, version 2
+    except Exception:  # noqa: BLE001 - not Windows, or a Windows without it: as the test process is
+        return lambda: None
+    return (lambda: user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(was))) if was else (lambda: None)
+
+
+def test_the_new_versions_rows_fit_at_150_percent_and_nothing_in_them_moves(app, root, monkeypatch):  # noqa: F811
+    """Settings > New versions in the installed program, at 150 % on the smallest screen Windows offers that scaling
+    on (1024 x 768 in its own measure), the window at its narrowest. The first row is the version and what is known
+    about a newer one, as before Update now came; Update now has a row of its own - always there, pressable only when
+    there is something to install, its line saying how far an update is. Every text of both rows fits on its line in
+    every state, and nothing in them moves: not when an update becomes known, not through its steps, not after."""
+    import tkinter as tk
+
+    from radar import buildinfo, updater
+    from radar.updates import Release
+
+    monkeypatch.setattr(updater, "installable", lambda: True)
+    # the version as a release names itself (a build left in this folder may add "(dev.<commit>+changes)", which
+    # is not what the installed program shows)
+    monkeypatch.setattr(buildinfo, "BUILD", "")
+    app.can_update_now = lambda: app.updates.available is not None and app.updates.available.installable
+    before = theme._scale
+    monkeypatch.setattr(theme, "_per_monitor", theme._per_monitor)   # (put back afterwards: other tests set their scale)
+    # as the installed program draws: every screen at its own scaling (theme.set_dpi_awareness) - here for this
+    # thread and this test only: set for the process it cannot be taken back, and the tests that follow would
+    # measure the screen in one unit and their windows in another
+    aware = _per_monitor_aware()
+    theme._per_monitor = False                                       # the scale set here, not the pointer's screen's
+    monkeypatch.setattr(tk.Misc, "winfo_screenwidth", lambda self: 1536)
+    monkeypatch.setattr(tk.Misc, "winfo_screenheight", lambda self: 1152)
+    win = None
+    try:
+        theme.set_scale(root, 1.5)
+        win = revealed(app, root, "settings", "appearance")
+        narrowest = win.top.minsize()[0]
+        win.top.geometry(f"{narrowest}x{win.top.winfo_height()}")
+        settle(root, 30)
+        # (a screen smaller than the one played here - the build machine's - cannot hold the window at 150 %: there
+        # what is cut is not asked, only that nothing moves)
+        roomy = win.top.winfo_width() >= narrowest
+        first_row, second_row = win.version_row, win.update_row
+        rows = [first_row.master.master, second_row.master.master]   # a row: its controls, then title and line
+        texts = [w for line in (first_row, second_row) for w in line.master.winfo_children()]
+        buttons = [w for row in rows for w in row.winfo_children()[0].winfo_children()]
+        assert [b.cget("text") for b in buttons] == ["Open the releases page", "Look now", "Update now"]
+        assert buttons[-1] is win.update_button and str(win.update_button.cget("style")) == "Accent.TButton"
+        assert texts[0].cget("text").startswith("RADAR ") and texts[2].cget("text") == "Install the newer version"
+        x0, y0 = win.top.winfo_rootx(), win.top.winfo_rooty()
+
+        def places():
+            return [(w.winfo_rootx() - x0, w.winfo_rooty() - y0, w.winfo_width(), w.winfo_height())
+                    for w in rows + texts + buttons]
+
+        first = places()
+
+        def looks(said, line, pressable):
+            settle(root)
+            assert (first_row.cget("text"), second_row.cget("text")) == (said, line)
+            assert win.update_button.instate(["!disabled" if pressable else "disabled"]), line
+            cut = [(t.cget("text"), t.winfo_reqwidth(), t.winfo_width()) for t in texts
+                   if t.winfo_reqwidth() > t.winfo_width() or t.winfo_reqheight() > t.winfo_height()]
+            assert not (roomy and cut), cut
+            assert places() == first, line
+
+        looks("No newer version is known.", "Nothing to install.", False)
+        app.updates.available = installable_release()
+        app.ui_call(app._show_update_status)                                        # (what a check that found it does)
+        looks("Version 10.0.15 is available.", "Version 10.0.15 can be installed.", True)
+        app._updating = True
+        for text in [app.UPDATE_DOWNLOADING.format(0), app.UPDATE_DOWNLOADING.format(42),
+                     app.UPDATE_DOWNLOADING.format(99), app.UPDATE_CHECKING, app.UPDATE_INSTALLING]:
+            app._set_update_status(text)
+            looks("Version 10.0.15 is available.", text, False)                     # (not pressed twice meanwhile)
+        app._updating = False
+        app._set_update_status("")                                                  # it failed: back to where it was
+        looks("Version 10.0.15 is available.", "Version 10.0.15 can be installed.", True)
+        app.updates.available = Release("10.0.15", "https://github.com/EXepCion/RADAR/releases/tag/v10.0.15")
+        app.ui_call(app._show_update_status)                                        # a release without its installer
+        looks("Version 10.0.15 is available.", "Nothing to install.", False)
+    finally:
+        if win is not None and win.exists():
+            win.top.destroy()
+            settle(root)
+        theme.set_scale(root, before)
+        aware()
+
+
+def test_switching_the_check_off_forgets_the_newer_version_on_the_page_too(app, root, monkeypatch):  # noqa: F811
+    """What was known about a newer version is forgotten - and the page says so at once: Update now cannot be
+    pressed any more (pressed, it would have opened the release page)."""
+    from radar import updater
+
+    monkeypatch.setattr(updater, "installable", lambda: True)
+    app.can_update_now = lambda: app.updates.available is not None and app.updates.available.installable
+    app.updates.available = installable_release()
+    pages = []
+    app.open_update_page = lambda: pages.append(1)
+    win = revealed(app, root, "settings", "appearance")
+    assert win.version_row.cget("text") == "Version 10.0.15 is available." and win.update_button.instate(["!disabled"])
+    title = next(w for w in every(win.top) if w.winfo_class() == "TLabel" and w.cget("text") == "Check for new versions")
+    switch = next(w for w in every(title.master.master) if w.winfo_class() == "TCheckbutton")
+    switch.invoke()
+    settle(root)
+    assert not app.check_updates and app.updates.available is None
+    assert win.version_row.cget("text") == "No newer version is known." and "available" not in win.version_label.cget("text")
+    assert win.update_row.cget("text") == "Nothing to install." and win.update_button.instate(["disabled"])
+    win.update_button.invoke()
+    settle(root)
+    assert pages == []
+
+
+def test_the_portable_program_has_no_update_row(app, root):  # noqa: F811
+    win = app._open_main("settings", "appearance")
+    settle(root)
+    assert win.update_button is None and win.update_row is None    # (run from source, like the portable copy)
+    assert win.version_row.cget("text") == "No newer version is known."

@@ -55,6 +55,7 @@ STAGE_NAMES = {1: "Targeted", 2: "Password known", 3: "Suspicious access", 4: "P
 RULE_STAGES = {
     # 1 - someone is trying
     "distributed_attack": 1, "brute_force": 1, "password_spray": 1, "attack_tooling": 1, "mfa_exempt_watch": 1,
+    "slow_spray": 1,
     "hostile_reuse": 1,  # tried from a known attacker address (3 when somebody got in, see stage_of)
     # 2 - the password is known
     "password_not_completed": 2, "mfa_fatigue": 2, "mfa_report": 2,
@@ -450,7 +451,7 @@ def spread_findings(alerts: Iterable, now: datetime) -> list[Finding]:
                      f"because one of them, already under suspicion, acted on another."),
             occurred_at=chain[0].when,
             factors=_step_factors(chain) + [(SPREAD_POINTS, f"The steps run across {len(accounts)} accounts")],
-            fields={"Accounts": ", ".join(accounts)[:300], "Chain": steps,
+            fields={"Accounts": linkify.cut_list(accounts, 300), "Chain": steps,
                     "From / to": f"{timefmt.stamp(chain[0].when)} - {timefmt.stamp(chain[-1].end)}"},
             evidence=_step_rows(chain, owners),
             recommendation=("Treat these accounts as one incident. Start with the account of the first step: revoke its "

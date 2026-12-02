@@ -17,19 +17,29 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from .. import entra
-from ..graph import GraphError
+from ..graph import GraphError, page_cut
 from ..plugin_api import Finding, Plugin, PluginContext, Rule, Severity, StagedState
 from .signin_threats.models import graph_time, parse_time
 from .. import account_events
 from .signin_threats.scoring import severity_for
 
-# audit activities that give an account a new password WITHOUT needing the old one (see _password_signal)
+# audit activities that give an account a new password WITHOUT needing the old one (see _password_signal).
+# "Change user password" is also what Entra logs when people change their OWN password - which needs nothing but the
+# current one: it counts only when somebody else made it (an admin, the sync account bringing an on-premises change).
 PASSWORD_RESET_ACTIVITIES = {
     "reset password (self-service)": "self-service reset",
     "reset password (by admin)": "reset by an admin",
     "reset user password": "reset",
     "change user password": "changed",
 }
+OWN_CHANGE_ACTIVITIES = {"change user password"}
+
+
+def _own_change(audit: dict) -> bool:
+    """A password the account changed itself (whoever knows the password can do that: no response to anything)."""
+    return (audit.get("activityDisplayName") or "").strip().lower() in OWN_CHANGE_ACTIVITIES and _self_assigned(audit)
+
+
 AUDIT_URL = "https://portal.azure.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/Audit"
 CATEGORIES = ("RoleManagement", "ApplicationManagement", "UserManagement", "Policy", "PolicyManagement",
               "DirectoryManagement", "GroupManagement", "CrossTenantAccessSettings", "KeyManagement", "Device",
@@ -45,6 +55,7 @@ ASSIST_API_APP_ID = "2b8844d8-6c87-4fce-97a0-fbec9006e140"
 SUPPORT_ENGINEER_ROLE = "00cf5c54-4693-4f59-a0ac-ab79ef0a974d"
 SUPPORT_CASE_DAYS = 30
 EXCLUSION_CACHE_HOURS = 6
+BACKLOG_DAYS = 7  # audit entries a page limit left unread are read afterwards up to this far back
 
 # Microsoft-internal actors whose audit entries are consequences, not decisions (shell wildcards, lower case).
 SYSTEM_INITIATORS = [
@@ -55,7 +66,17 @@ SYSTEM_INITIATORS = [
     "azure credential configuration endpoint service", "intune *", "microsoft intune*",
 ]
 PIM_LIFECYCLE = ("pim activation", "activation expired")
+PIM_ACTORS = ["ms-pim", "azure ad pim"]  # PIM carrying out what it logged itself, with the admin who asked for it
+# PIM for Groups: Entra words a group's membership or ownership like a role ("Add eligible member to role in PIM
+# completed (permanent)", category GroupManagement, the access - "Member" or "Owner" - as the role, the group as a
+# target; see learn.microsoft.com/entra/identity/monitoring-health/reference-audit-activities). "... to group in PIM
+# ..." is matched as well. Activations ("... (PIM activation)") are not assignments and do not match.
+_GROUP_PIM = re.compile(r"^add (eligible )?(member|owner) to (role|group) in pim (requested|completed) "
+                        r"\((permanent|timebound)\)$")
 WEEKLY_RULES = {"app_credentials", "admin_credential_reset", "sensitive_reads", "app_owner_change", "tenant_changes"}
+# help-desk routine: a dismissed reminder of these is not brought back by more of the same (a bulk of key reads
+# raises the score, and that brings it back)
+ROUTINE_RULES = {"admin_credential_reset", "sensitive_reads"}
 
 # ---- application consent: judged by WHAT is granted, not by who clicked "Accept" ----
 CONSENT_ACTIVITIES = ("consent to application", "add delegated permission grant",
@@ -68,12 +89,17 @@ TIER0_PERMISSIONS = {
     "policy.readwrite.conditionalaccess", "policy.readwrite.permissiongrant", "privilegedaccess.readwrite.azuread",
     "organization.readwrite.all", "group.readwrite.all", "groupmember.readwrite.all", "directory.accessasuser.all",
     "full_access_as_app", "exchange.manageasapp",
+    # PIM itself: who is (eligible for) an admin role or a group that holds one
+    "roleassignmentschedule.readwrite.directory", "roleeligibilityschedule.readwrite.directory",
+    "privilegedassignmentschedule.readwrite.azureadgroup", "privilegedeligibilityschedule.readwrite.azureadgroup",
+    "privilegedaccess.readwrite.azureadgroup",
 }
 # content of mailboxes, files, chats, calendars ... and security data
 CONTENT_PERMISSION = re.compile(r"^(mail|mailboxsettings|files|sites|calendars|contacts|chat|channelmessage|notes|"
                                 r"tasks|onlinemeeting\w*|callrecords|ediscovery|threathunting|securityevents|"
                                 r"auditlog|ews)\.", re.I)
 BASIC_SCOPES = {"openid", "profile", "email", "offline_access", "user.read", "user.readbasic.all"}
+CONSENT_NAMES_PER_SCAN = 25  # application names of an earlier version's consent memory looked up per scan
 USER_CONSENT_POLICY_PREFIX = "managepermissiongrantsforself"
 
 TOP_ROLES = {"global administrator", "privileged role administrator", "privileged authentication administrator",
@@ -268,19 +294,35 @@ MASS_DELETION = {"users": 5, "groups": 10, "applications": 5}  # by one actor in
 
 
 def mass_deletion_findings(deleted: dict[tuple[str, str], list[dict]], limits: dict,
-                           automation: list[str]) -> list[Finding]:
+                           automation: list[str], earlier: dict | None = None) -> list[Finding]:
     """One finding per actor and day that deleted many accounts, groups or applications. An application and its
-    enterprise application, and an object deleted and then deleted for good, are one thing."""
+    enterprise application, and an object deleted and then deleted for good, are one thing.
+
+    ``earlier`` ({"actor|day": what the scans before saw}) is kept across scans and updated in place: twelve
+    accounts deleted over three scans are as many as twelve in one, and an entry read again counts once."""
+    earlier = earlier if earlier is not None else {}
     out: list[Finding] = []
     for (who, day), audits in deleted.items():
-        things: dict[str, set[str]] = defaultdict(set)
-        for_good: set[str] = set()
+        seen = earlier.get(f"{who}|{day}") or {}
+        things: dict[str, set[str]] = defaultdict(set, {k: set(v) for k, v in (seen.get("things") or {}).items()})
+        for_good: set[str] = set(seen.get("hard") or [])
+        rows = {r.get("Audit ID") or json.dumps(r, sort_keys=True): r for r in seen.get("rows") or []}
         for a in audits:
             kind, hard = DELETIONS[(a.get("activityDisplayName") or "").strip().lower()]
             for t in (a.get("targetResources") or [])[:1]:
                 things[kind].add(str(t.get("displayName") or t.get("userPrincipalName") or t.get("id") or "").lower())
             if hard:
                 for_good.add(kind)
+            row = {"Time": timefmt.sortable(parse_time(a["activityDateTime"]), seconds=True),
+                   "Activity": a.get("activityDisplayName", ""), "Category": a.get("category", ""),
+                   "Initiated by": _initiator(a), "Targets": _targets(a), "Correlation ID": a.get("correlationId", ""),
+                   "Audit ID": a.get("id", "")}
+            rows[row["Audit ID"] or json.dumps(row, sort_keys=True)] = row
+        rows_now = sorted(rows.values(), key=lambda r: r.get("Time") or "", reverse=True)
+        first = min([parse_time(a["activityDateTime"]) for a in audits]
+                    + ([parse_time(seen["first"])] if seen.get("first") else []))
+        earlier[f"{who}|{day}"] = {"things": {k: sorted(v) for k, v in things.items()}, "hard": sorted(for_good),
+                                   "rows": rows_now[:50], "first": first.isoformat()}
         over = {k: len(v) for k, v in things.items()
                 if int(limits.get(k, MASS_DELETION.get(k, 0)) or 0) and len(v) >= int(limits.get(k, MASS_DELETION[k]))}
         if not over:
@@ -295,20 +337,16 @@ def mass_deletion_findings(deleted: dict[tuple[str, str], list[dict]], limits: d
         if _matches(who, automation):
             factors.append((-30, f"Known automation of the tenant ({who})"))
         score = max(0, min(100, sum(p for p, _ in factors)))
-        activities = sorted({a.get("activityDisplayName", "") for a in audits})
+        activities = sorted({r.get("Activity", "") for r in rows_now} | {a.get("activityDisplayName", "") for a in audits})
         out.append(Finding(
             key=f"diraudit|mass_deletion|{who}|{day}", rule_id="mass_deletion", severity=severity_for(score),
             score=score, factors=factors, subjects=_subject(who),
             title=f"Many objects deleted at once: {who} ({what})",
             summary=(f"{who} deleted {what} on {day}. A planned clean-up looks like this - and so does someone "
                      f"destroying what an account can reach."),
-            occurred_at=min(parse_time(a["activityDateTime"]) for a in audits),
+            occurred_at=first,
             fields={"Initiated by": who, "Deleted": what, "Activities": ", ".join(activities)},
-            evidence=[{"Time": timefmt.sortable(parse_time(a["activityDateTime"]), seconds=True),
-                       "Activity": a.get("activityDisplayName", ""), "Category": a.get("category", ""),
-                       "Initiated by": _initiator(a), "Targets": _targets(a),
-                       "Correlation ID": a.get("correlationId", "")}
-                      for a in sorted(audits, key=lambda a: a["activityDateTime"], reverse=True)[:50]],
+            evidence=[dict(r) for r in rows_now[:50]],
             recommendation=("Check that the clean-up was planned. If not: secure the account that did it, and restore "
                             "what was deleted - accounts, Microsoft 365 groups and applications can be restored for "
                             "30 days unless they were deleted for good."),
@@ -402,10 +440,37 @@ def _scope(audit: dict) -> tuple[str, str] | None:
     return None
 
 
+def _pim_group(audit: dict) -> str:
+    """The group a PIM for Groups entry is about ('' for any other entry)."""
+    if (audit.get("category") or "").lower() != "groupmanagement":
+        return ""
+    return next((str(t.get("displayName") or t.get("id")).strip() for t in audit.get("targetResources") or []
+                 if str(t.get("type", "")).lower() == "group" and (t.get("displayName") or t.get("id"))), "")
+
+
+def group_pim_grant(audit: dict) -> tuple[bool, bool] | None:
+    """(eligible, owner) when the entry gives a membership or an ownership of a group through PIM for Groups (see
+    _GROUP_PIM); None for anything else."""
+    found = _GROUP_PIM.match((audit.get("activityDisplayName") or "").strip().lower())
+    if not found or not _group_id(audit) or (found.group(3) == "role" and not _pim_group(audit)):
+        return None  # (a directory role assigned through PIM: the role_assignment rule)
+    return bool(found.group(1)), found.group(2) == "owner" or _role(audit).lower() == "owner"
+
+
+def _member(audit: dict) -> str:
+    """The account a group change was made for."""
+    return next((t.get("userPrincipalName") or t.get("displayName") for t in audit.get("targetResources") or []
+                 if str(t.get("type", "")).lower() in ("user", "serviceprincipal", "device")
+                 and (t.get("userPrincipalName") or t.get("displayName"))), None) or "an account"
+
+
 def _role_text(audit: dict) -> str:
-    """'Owner on Contoso Production (Azure subscription)', or just the directory role's name."""
-    role, scope = _role(audit), _scope(audit)
-    return f"{role} on {scope[1]} ({scope[0]})" if role and scope else role
+    """'Owner on Contoso Production (Azure subscription)', 'Member of App Owners (group)' (PIM for Groups), or just
+    the directory role's name."""
+    role, scope, group = _role(audit), _scope(audit), _pim_group(audit)
+    if role and scope:
+        return f"{role} on {scope[1]} ({scope[0]})"
+    return f"{role} of {group} (group)" if role and group else role
 
 
 def _receivers(audit: dict) -> list[str]:
@@ -501,6 +566,58 @@ def _matches(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, p.lower()) for p in patterns)
 
 
+# ---- a Conditional Access policy edited: most edits are upkeep; these switch protection off
+CA_EXCLUSIONS = {("users", "excludeusers"): "excludeUsers", ("users", "excludegroups"): "excludeGroups",
+                 ("users", "excluderoles"): "excludeRoles", ("applications", "excludeapplications"): "excludeApplications",
+                 ("locations", "excludelocations"): "excludeLocations"}
+CA_STRONG_CONTROLS = {"mfa": "MFA", "block": "the block", "compliantdevice": "a compliant device",
+                      "domainjoineddevice": "a hybrid-joined device"}
+
+
+def _policy_list(policy: dict, *path: str) -> set[str]:
+    node = policy
+    for step in path:
+        node = node.get(step) if isinstance(node, dict) else None
+    return {str(x).lower() for x in node} if isinstance(node, list) else set()
+
+
+def ca_weakening_factors(audit: dict) -> list[tuple[int, str]]:
+    """What an update of a Conditional Access policy switched off, from the policy before and after it (the entry
+    carries both as JSON). Missing or cut short - Entra shortens long values -: nothing is said, and the edit counts
+    as any other."""
+    old = new = None
+    for t in audit.get("targetResources") or []:
+        for p in t.get("modifiedProperties") or []:
+            if str(p.get("displayName") or "").replace(" ", "").lower() == "conditionalaccesspolicy":
+                old, new = _json_value(p.get("oldValue")), _json_value(p.get("newValue"))
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return []
+    factors: list[tuple[int, str]] = []
+    was, now = str(old.get("state") or "").lower(), str(new.get("state") or "").lower()
+    if was == "enabled" and now and now != "enabled":
+        factors.append((25, "Policy switched off: " + ("report-only now - it logs what it would do and enforces "
+                                                      "nothing" if "report" in now else "disabled")))
+    if "enabled" not in (was, now) and (was or now):
+        return factors  # a policy that enforced nothing before or after: weakening it changes no protection
+    grown = [f"{label} +{len(added)}" for (part, key), label in CA_EXCLUSIONS.items()
+             for added in [_policy_list(new, "conditions", part, key) - _policy_list(old, "conditions", part, key)]
+             if added]
+    if grown:
+        factors.append((10, "New exclusion from the policy (what it no longer applies to): " + ", ".join(grown)))
+    before, after = (_policy_list(old, "grantcontrols", "builtincontrols"),
+                     _policy_list(new, "grantcontrols", "builtincontrols"))
+    lost = [label for control, label in CA_STRONG_CONTROLS.items() if control in before and control not in after]
+    grant_old, grant_new = (p.get("grantcontrols") if isinstance(p.get("grantcontrols"), dict) else {} for p in (old, new))
+    if grant_old.get("authenticationstrength") and not grant_new.get("authenticationstrength"):
+        lost.append("an authentication strength")
+    if len(after) > 1 and str(grant_old.get("operator") or "").lower() == "and" \
+            and str(grant_new.get("operator") or "").lower() == "or":
+        lost.append("all of its controls (one of them is enough now)")
+    if lost:
+        factors.append((20, "Grant controls weakened: the policy no longer requires " + ", ".join(lost)))
+    return factors
+
+
 def score_audit(rid: str, audit: dict, automation: list[str]) -> tuple[int, list[tuple[int, str]]] | None:
     """(score, factors) for one audit event of a rule, or None if it does not match."""
     activity = (audit.get("activityDisplayName") or "").lower()
@@ -513,6 +630,8 @@ def score_audit(rid: str, audit: dict, automation: list[str]) -> tuple[int, list
     if rid == "named_locations" and any('"istrusted":true' in str(v).lower().replace(" ", "")
                                         for v in _props(audit).values()):
         factors.append((20, TRUSTED_LOCATION_REASON))
+    if rid == "conditional_access" and activity.startswith("update"):
+        factors += ca_weakening_factors(audit)
     role = _role(audit)
     if rid == "role_assignment" and role:
         scope = _scope(audit)
@@ -524,7 +643,7 @@ def score_audit(rid: str, audit: dict, automation: list[str]) -> tuple[int, list
         elif role.lower() in TOP_ROLES:
             factors.append((25, f"Highly privileged role: {role}"))
         else:
-            factors.append((0, f"Role: {role}"))
+            factors.append((0, f"Role: {_role_text(audit)}"))
     if rid == "role_assignment" and _self_assigned(audit):
         factors.append((5, "Given to their own account"))
     who = _initiator(audit)
@@ -787,13 +906,20 @@ def classify_permissions(kind: str, scopes: set[str]) -> tuple[int, str, bool]:
         (5, f"Basic sign-in permissions only ({', '.join(sorted(scopes))})", False)
 
 
+def _grant_holder(e: ConsentEvent, app: str) -> str:
+    """Who a grant is remembered for: the application's service principal ('id:<object id>'), its name only when
+    the entry names no id."""
+    return f"id:{e.client_id.lower()}" if e.client_id else f"name:{app.lower()}"
+
+
 def consent_findings(events: list[ConsentEvent], automation: list[str], user_consent_allowed: bool,
                      granted: dict[str, str] | None = None, names: dict[str, str] | None = None,
                      batch: list[dict] | None = None) -> list[Finding]:
     """One finding per app and week. The FIRST grant of a dangerous permission alerts; everything else (admin
     consents, read-only app permissions, re-grants) is a signal (see correlation.py).
 
-    ``granted`` ({"app|kind|permission": first seen}) remembers grants across runs and is updated in place;
+    ``granted`` ({"id:<service principal>|kind|permission": first seen}) remembers grants across runs and is updated
+    in place (entries an earlier version kept by the app's name still count until they are moved: _consent_memory);
     ``names`` maps service principal ids to names for events that do not carry one; ``batch`` (all audit events of
     the run) shows what an app did with a permission it gave itself and whether it removed it again.
     """
@@ -813,17 +939,22 @@ def consent_findings(events: list[ConsentEvent], automation: list[str], user_con
         factors: list[tuple[int, str]] = []
         alert = False
         for kind in ("application", "delegated"):
-            scopes = set().union(*(e.scopes for e in evs if e.kind == kind))
-            keys = {s: f"{app.lower()}|{kind}|{s.lower()}" for s in scopes}
-            known = {s for s in scopes if granted.get(keys[s], start) < start}
+            # remembered per application (its service principal), not per name: a new app named like one that
+            # holds a permission is a new app
+            pairs = {(_grant_holder(e, app), s) for e in evs if e.kind == kind for s in e.scopes}
+            scopes = {s for _, s in pairs}
+            keys = {(h, s): f"{h}|{kind}|{s.lower()}" for h, s in pairs}
+            legacy = {s: f"{app.lower()}|{kind}|{s.lower()}" for s in scopes}  # (kept by name, not moved yet)
+            known = {s for s in scopes if all(granted.get(keys[(h, x)], start) < start
+                                              or granted.get(legacy[x], start) < start for h, x in pairs if x == s)}
             if scopes - known:
                 pts, reason, own = classify_permissions(kind, scopes - known)
                 factors.append((pts, reason))
                 alert |= own
             if known:
                 factors.append((0, f"Granted to this app before as well (re-grant): {', '.join(sorted(known))}"))
-            for s in scopes:
-                granted[keys[s]] = min(granted.get(keys[s], start), start)
+            for key in keys.values():
+                granted[key] = min(granted.get(key, start), start)
         if not factors:
             continue
         # only the most dangerous grant counts; the others are listed for information
@@ -886,6 +1017,7 @@ def consent_findings(events: list[ConsentEvent], automation: list[str], user_con
                             "shows other suspicious activity - check the consent was really intended."),
             links=[("Open audit logs", AUDIT_URL),
                    ("Enterprise applications", "https://portal.azure.com/#view/Microsoft_AAD_IAM/StartboardApplicationsMenuBlade/~/AppAppsPreview")],
+            new_entries_reopen=True,  # a further grant to the app that week is a decision of its own
         ))
     return out
 
@@ -969,6 +1101,8 @@ class DirectoryAuditPlugin(Plugin):
         "automation_initiators": [],
         "system_initiators": SYSTEM_INITIATORS,
         "max_pages": 200,
+        # entries more than max_pages held: read by the scans after it, this many pages per scan
+        "backlog_pages_per_run": 50,
         # alerts about app-only changes: look up where the app signed in, with which credential, who uses it
         "app_origin_lookup": True,
         # accounts / groups / applications deleted by one actor in a day, from this count on (0 = not watched)
@@ -998,6 +1132,7 @@ class DirectoryAuditPlugin(Plugin):
         invites: list[dict] = []
         exclusion_changes: list[tuple[dict, str, str]] = []
         privileged: list[tuple[dict, str]] = []
+        pim_groups: dict[tuple, list[dict]] = defaultdict(list)  # (group, member, (eligible, owner), day) -> entries
         role_groups: dict[str, str] | None = None  # asked for when the first group change comes along
         disabled: list[dict] = []
         deleted: dict[tuple[str, str], list[dict]] = defaultdict(list)
@@ -1006,7 +1141,16 @@ class DirectoryAuditPlugin(Plugin):
         support_cases_opened: list[tuple[dict, str]] = []
         cross_tenant: list[tuple[dict, list]] = []
         context_signals: list[Finding] = []
-        audits = list(self._fetch(ctx, since, int(s.get("max_pages", 200))))
+        read: dict = {}
+        audits = list(self._fetch(ctx, since, int(s.get("max_pages", 200)), read=read))
+        have = {a.get("id") for a in audits}
+        audits += [a for a in self._read_backlog(ctx, now) if a.get("id") not in have]  # what earlier scans owe
+        if read.get("cut") and read.get("first") and read.get("last"):
+            first, last = parse_time(read["first"]), parse_time(read["last"])
+            # Graph lists the newest first: what the page limit left unread lies between ``since`` and the last entry
+            # read. (Listed oldest first, the bookmark - the newest entry read - is where the next scan goes on.)
+            if last <= first:
+                self._note_backlog(ctx, since, last + timedelta(seconds=1), now)
         self._keep_account_events(ctx, audits, now)
         audits += self._enables_from_before(ctx, audits, now)
         # support cases first: the engineer's role assignment follows seconds later, often in the same batch
@@ -1036,7 +1180,7 @@ class DirectoryAuditPlugin(Plugin):
                 disabled.append(audit)  # context signal only (offboarding is routine); see radar.correlation
                 continue
             if activity in PASSWORD_RESET_ACTIVITIES and ctx.rule_enabled("session_revocations") \
-                    and (audit.get("result") or "").lower() == "success":
+                    and (audit.get("result") or "").lower() == "success" and not _own_change(audit):
                 context_signals.append(self._password_signal(audit))  # (no "continue": resets by admins are also watched)
             if activity == "enable account" and ctx.rule_enabled("guest_invites") \
                     and (audit.get("result") or "").lower() == "success":
@@ -1052,6 +1196,23 @@ class DirectoryAuditPlugin(Plugin):
                 if gid in exclusion_groups:  # checked before the system-actor filter: approvals count too
                     exclusion_changes.append((audit, gid, exclusion_groups[gid]))
                     continue
+            # Groups that can hold admin roles: also checked before the system-actor filter (an approval adds the
+            # member as a Microsoft service). PIM's own "Add member to group" is left out: it carries out an
+            # assignment that PIM logs with the admin who made it - or an activation, which is routine.
+            pim_grant = group_pim_grant(audit)
+            if ctx.rule_enabled("privileged_group") and (audit.get("result") or "").lower() == "success" and (
+                    pim_grant or (activity in ("add member to group", "add owner to group")
+                                  and not _matches(who, PIM_ACTORS))):
+                if role_groups is None:
+                    role_groups = self._role_groups(ctx, now)
+                gid = _group_id(audit)
+                if gid in role_groups:
+                    if pim_grant:  # logged as requested and completed: one alert per assignment and day
+                        pim_groups[(gid, _member(audit).lower(), pim_grant,
+                                    when.astimezone().strftime("%Y-%m-%d"))].append(audit)
+                    else:
+                        privileged.append((audit, role_groups[gid]))
+                    continue
             if (audit.get("result") or "").lower() != "success" or _matches(who, skip):
                 continue
             if any(p in activity for p in PIM_LIFECYCLE):
@@ -1059,13 +1220,6 @@ class DirectoryAuditPlugin(Plugin):
             if activity == "invite external user" and ctx.rule_enabled("guest_invites"):
                 invites.append(audit)
                 continue
-            if activity in ("add member to group", "add owner to group") and ctx.rule_enabled("privileged_group"):
-                if role_groups is None:
-                    role_groups = self._role_groups(ctx, now)
-                gid = _group_id(audit)
-                if gid in role_groups:
-                    privileged.append((audit, role_groups[gid]))
-                    continue
             if activity in DELETIONS and ctx.rule_enabled("mass_deletion"):
                 deleted[(who, when.astimezone().strftime("%Y-%m-%d"))].append(audit)
             if ctx.rule_enabled("partner_access"):
@@ -1127,54 +1281,64 @@ class DirectoryAuditPlugin(Plugin):
 
         findings = [self._invite_finding(a) for a in invites]
         findings += [self._exclusion_finding(a, gid, name) for a, gid, name in exclusion_changes]
-        findings += [self._privileged_group_finding(a, name, automation) for a, name in privileged]
+        findings += [self._privileged_group_finding([a], name, automation) for a, name in privileged]
+        findings += [self._privileged_group_finding(entries, (role_groups or {})[gid], automation)
+                     for (gid, *_rest), entries in pim_groups.items()]
         findings += [self._disabled_signal(a) for a in disabled]
-        findings += mass_deletion_findings(deleted, dict(s.get("mass_deletion") or {}), automation)
+        if deleted:
+            gone = dict(ctx.state.get("deletions") or {})  # what the scans before saw, per actor and day
+            findings += mass_deletion_findings(deleted, dict(s.get("mass_deletion") or {}), automation, gone)
+            days = sorted({k.rsplit("|", 1)[1] for k in gone})[-3:]  # the last three days are enough to add up
+            ctx.state.set("deletions", {k: v for k, v in gone.items() if k.rsplit("|", 1)[1] in days})
         findings += [self._support_case_record(a, by) for a, by in support_cases_opened]
         findings += [self._cross_tenant_finding(ctx, a, factors) for a, factors in cross_tenant]
         findings += context_signals
+        granted = self._consent_memory(ctx) if ctx.rule_enabled("consent_grant") else {}
         if consents:
             events = [e for e in (parse_consent(a) for a in consents) if e]
-            granted = dict(ctx.state.get("consent_granted") or {})
             findings += consent_findings(events, automation, self._user_consent_allowed(ctx, now), granted,
                                          self._app_names(ctx, events), batch=audits)
             ctx.state.set("consent_granted", granted)
         findings += [self._consent_policy_finding(a, reason) for a, reason in consent_policy]
         rule_names = {r.id: r.name for r in self.rules}
+        # (``entries``, not ``audits``: after these alerts the whole batch is still needed - _add_app_origins finds
+        # the app behind an alert of any of them by its correlation id; ``count`` is what the scan checked)
         for (rid, who, day), items in groups.items():
-            audits = [a for a, _, _ in items]
+            entries = [a for a, _, _ in items]
             score, factors = max(((sc, f) for _, sc, f in items), key=lambda x: x[0])
-            if rid == "sensitive_reads" and len(audits) >= SENSITIVE_READS_BULK:
-                factors = factors + [(25, f"{len(audits)} device secrets read by the same person in one week")]
+            read = self._week_reads(ctx, who, day, entries) if rid == "sensitive_reads" else 0
+            if read >= SENSITIVE_READS_BULK:
+                factors = factors + [(25, f"{read} device secrets read by the same person in one week")]
                 score = min(69, score + 25)
-            activities = sorted({a.get("activityDisplayName", "") for a in audits})
-            roles = sorted({_role_text(a) for a in audits} - {""})
-            done_to = _done_to(audits, who)
-            said = (f"{who} made {len(audits)} change(s) in {day}: {', '.join(activities)}. "
-                    f"Targets: {_targets(audits[0])}" + (" ..." if len(audits) > 1 else ""))
+            activities = sorted({a.get("activityDisplayName", "") for a in entries})
+            roles = sorted({_role_text(a) for a in entries} - {""})
+            done_to = _done_to(entries, who)
+            said = (f"{who} made {len(entries)} change(s) in {day}: {', '.join(activities)}. "
+                    f"Targets: {_targets(entries[0])}" + (" ..." if len(entries) > 1 else ""))
             if rid == "role_assignment" and roles:
                 # one assignment is logged several times (requested, completed, the directory's own entry): what
                 # was given to whom is said once
                 given: dict[str, set[str]] = {}
-                for a in audits:
+                for a in entries:
                     if _role_text(a):
                         given.setdefault(_role_text(a), set()).update(_receivers(a) or [""])
-                count = sum(len(v) for v in given.values())
-                own = any(_self_assigned(a) for a in audits)
-                said = (f"{who} made {count} role assignment(s) in {day}: "
-                        + "; ".join(f"{role} for {', '.join(sorted(x for x in to if x)) or 'an account'}"
-                                    for role, to in sorted(given.items()))[:500]
+                assigned = sum(len(v) for v in given.values())
+                own = any(_self_assigned(a) for a in entries)
+                said = (f"{who} made {assigned} role assignment(s) in {day}: "
+                        + linkify.cut_list((f"{role} for "
+                                            f"{linkify.cut_list(sorted(x for x in to if x), 300) or 'an account'}"
+                                            for role, to in sorted(given.items())), 500, "; ")
                         + (" - among them their own account" if own else "") + ".")
             findings.append(Finding(
                 key=f"diraudit|{rid}|{who}|{day}", rule_id=rid, severity=severity_for(score), score=score,
                 factors=factors,
                 title=(f"{rule_names[rid]}: {who}" + (f" ({', '.join(roles[:3])})" if roles else "")),
                 summary=said,
-                occurred_at=min(parse_time(a["activityDateTime"]) for a in audits),
+                occurred_at=min(parse_time(a["activityDateTime"]) for a in entries),
                 fields={"Initiated by": who, "Activities": ", ".join(activities), "Roles": ", ".join(roles) or "-",
                         **({"Done to": ", ".join(done_to[:10]) + (" ..." if len(done_to) > 10 else "")} if done_to else {})},
                 # everybody it is about: who did it, the accounts it was done to, the application it was done to
-                subjects=_subject(who) + done_to + ([f"app:{n.lower()}" for n in _app_names(audits)]
+                subjects=_subject(who) + done_to + ([f"app:{n.lower()}" for n in _app_names(entries)]
                                                     if rid in APP_TARGET_RULES else []),
                 evidence=[{
                     "Time": timefmt.sortable(parse_time(a["activityDateTime"]), seconds=True),
@@ -1183,10 +1347,14 @@ class DirectoryAuditPlugin(Plugin):
                     "Initiated by": _initiator(a),
                     "Targets": _targets(a),
                     "Correlation ID": a.get("correlationId", ""),
-                } for a in sorted(audits, key=lambda a: a["activityDateTime"], reverse=True)[:50]],
+                    "Audit ID": a.get("id", ""),
+                } for a in sorted(entries, key=lambda a: a["activityDateTime"], reverse=True)[:50]],
                 recommendation="Verify the change was planned and made by the right person. Revert it and "
                                "investigate the initiating account if not.",
                 links=[("Open audit logs", AUDIT_URL)],
+                # the next role given, secret added, policy changed by the same actor that day is a decision of
+                # its own; help-desk routine (keys read, passwords reset) stays one reminder per person and week
+                new_entries_reopen=rid not in ROUTINE_RULES,
             ))
         if findings:
             hostile = self._attacker_addresses(ctx, now)
@@ -1196,6 +1364,19 @@ class DirectoryAuditPlugin(Plugin):
             self._add_app_origins(ctx, findings, audits)
         ctx.set_status(f"{count} audit event(s) checked, {len(findings)} finding(s)")
         return findings
+
+    @staticmethod
+    def _week_reads(ctx: PluginContext, who: str, week: str, audits: list[dict]) -> int:
+        """Device secrets read by one person in one week, the scans before this one included: twelve reads over
+        three scans are a bulk as much as twelve in one. Each entry counts once (every scan reads the last half hour
+        again); the weeks before the last three are forgotten."""
+        kept = dict(ctx.state.get("sensitive_reads") or {})
+        key = f"{who.lower()}|{week}"
+        ids = list(dict.fromkeys([*kept.get(key, []), *(a["id"] for a in audits if a.get("id"))]))
+        kept[key] = ids[-1000:]
+        weeks = sorted({k.rsplit("|", 1)[1] for k in kept})[-3:]
+        ctx.state.set("sensitive_reads", {k: v for k, v in kept.items() if k.rsplit("|", 1)[1] in weeks})
+        return len(ids)
 
     @staticmethod
     def _attacker_addresses(ctx: PluginContext, now) -> dict[str, str]:
@@ -1469,6 +1650,40 @@ class DirectoryAuditPlugin(Plugin):
         )
 
     @staticmethod
+    def _consent_memory(ctx: PluginContext) -> dict[str, str]:
+        """What was granted to which application before (see consent_findings). Versions before 1.0.14 kept it by
+        the application's NAME, and a new application named like one that holds a permission passed as known. Such
+        entries are moved to the service principals that carry the name NOW - at the first scans after the update,
+        whether or not a consent comes along: what existed then is what the name meant, a look-alike made later is
+        new. A few names per scan (one request each); a name not asked for yet counts as before. A name that no
+        application carries any more is forgotten."""
+        granted = dict(ctx.state.get("consent_granted") or {})
+        names = sorted({k.rsplit("|", 2)[0] for k in granted if not k.startswith(("id:", "name:")) and k.count("|") >= 2})
+        moved = False
+        for name in names[:CONSENT_NAMES_PER_SCAN]:
+            if _GUID.fullmatch(name):
+                ids = [name]  # (kept by its id already: the grant named no application)
+            else:
+                try:
+                    found = list(ctx.graph.get_all("/v1.0/servicePrincipals", {
+                        "$filter": "displayName eq '" + name.replace("'", "''") + "'", "$select": "id,displayName"},
+                        max_pages=2))
+                except Exception as exc:  # noqa: BLE001 - no access / throttled: asked again by the next scan
+                    ctx.log.info("Consent memory not moved to application ids yet: %s", exc)
+                    break
+                ids = sorted({str(sp["id"]).lower() for sp in found
+                              if sp.get("id") and str(sp.get("displayName") or "").lower() == name})
+            for key in [k for k in granted if k.rsplit("|", 2)[0] == name and not k.startswith(("id:", "name:"))]:
+                first = granted.pop(key)
+                for sp in ids:
+                    new = f"id:{sp}{key[len(name):]}"
+                    granted[new] = min(granted.get(new, first), first)
+            moved = True
+        if moved:
+            ctx.state.set("consent_granted", granted)
+        return granted
+
+    @staticmethod
     def _app_names(ctx: PluginContext, events: list[ConsentEvent]) -> dict[str, str]:
         """Names of service principals that a grant event identifies only by id (looked up once, cached)."""
         names = dict(ctx.state.get("sp_names") or {})
@@ -1516,16 +1731,17 @@ class DirectoryAuditPlugin(Plugin):
 
     @staticmethod
     def _exclusion_groups(ctx: PluginContext, now) -> dict[str, dict]:
-        """{group id: {name, policies, mfa}} of groups excluded from any enforced CA policy (cached a few hours)."""
+        """{group id: {name, policies, mfa[, via]}} of groups excluded from any enforced CA policy, and the groups
+        inside them (cached a few hours; a list from before nested groups were read is read again at once)."""
         cached = ctx.state.get("ca_exclusion_groups")
-        if cached and now - parse_time(cached["at"]) < timedelta(hours=EXCLUSION_CACHE_HOURS):
+        if cached and cached.get("nested") and now - parse_time(cached["at"]) < timedelta(hours=EXCLUSION_CACHE_HOURS):
             return cached["groups"]
         try:
             groups = entra.ca_exclusion_groups(ctx.graph)
         except Exception as exc:
             ctx.log.warning("Could not read Conditional Access exclusions: %s", exc)
             return cached["groups"] if cached else {}
-        ctx.state.set("ca_exclusion_groups", {"at": now.isoformat(), "groups": groups})
+        ctx.state.set("ca_exclusion_groups", {"at": now.isoformat(), "groups": groups, "nested": True})
         return groups
 
     @staticmethod
@@ -1543,32 +1759,50 @@ class DirectoryAuditPlugin(Plugin):
         return groups
 
     @staticmethod
-    def _privileged_group_finding(audit: dict, group: str, automation: list[str]) -> Finding:
-        who, when = _initiator(audit), parse_time(audit["activityDateTime"])
-        owner = "owner" in (audit.get("activityDisplayName") or "").lower()
-        member = next((t.get("userPrincipalName") or t.get("displayName") for t in audit.get("targetResources") or []
-                       if str(t.get("type", "")).lower() in ("user", "serviceprincipal", "device")), None) or "an account"
-        if owner:
+    def _privileged_group_finding(audits: list[dict], group: str, automation: list[str]) -> Finding:
+        """A member or owner added to a group that can hold admin roles: directly (one entry), or through PIM for
+        Groups (the entries of one assignment: requested and completed - the admin who asked for it is the actor)."""
+        audit = next((a for a in audits if (a.get("initiatedBy") or {}).get("user")), audits[0])
+        who, when = _initiator(audit), min(parse_time(a["activityDateTime"]) for a in audits)
+        grant = group_pim_grant(audit)
+        eligible, owner = grant if grant else (False, "owner" in (audit.get("activityDisplayName") or "").lower())
+        member = _member(audit)
+        if eligible:  # one activation (with MFA, maybe an approval) away from it: a little less than having it
+            factors = [(45, f"{member} was made eligible to own {group}, a group that can hold admin roles - one "
+                            f"activation away from deciding who its members are (PIM for Groups)")] if owner else \
+                [(50, f"{member} was made eligible for {group}, a group that can hold admin roles - one activation "
+                      f"away from its roles, and no role assignment is logged for it (PIM for Groups)")]
+        elif owner:
             factors = [(55, f"{member} was made an owner of {group}, a group that can hold admin roles - an owner "
-                            f"decides who its members are")]
+                            f"decides who its members are" + (" (PIM for Groups)" if grant else ""))]
         else:
             factors = [(60, f"{member} was added to {group}, a group that can hold admin roles - its roles are now "
-                            f"this account's, and no role assignment is logged for it")]
+                            f"this account's, and no role assignment is logged for it" + (" (PIM for Groups)" if grant else ""))]
         if _matches(who, automation):
             factors.append((-30, f"Known automation of the tenant ({who})"))
         score = max(0, min(100, sum(p for p, _ in factors)))
         subjects = _subject(who) + ([str(member).lower()] if "@" in str(member) else [])
+        what = ("eligible-owner" if owner else "eligible") if eligible else ("owner" if owner else "member")
         return Finding(
-            key=f"privgroup|{audit.get('id')}", rule_id="privileged_group", severity=severity_for(score), score=score,
-            factors=factors, subjects=subjects,
-            title=f"{'Owner' if owner else 'Member'} added to a group that can hold admin roles: {member} -> {group}",
+            # one assignment through PIM is logged more than once, and read again by the next scan: its key is what
+            # was given to whom on which day
+            key=(f"privgroup|pim|{_group_id(audit)}|{str(member).lower()}|{what}|{when.astimezone():%Y-%m-%d}" if grant
+                 else f"privgroup|{audit.get('id')}"),
+            rule_id="privileged_group", severity=severity_for(score), score=score, factors=factors, subjects=subjects,
+            title=(f"Made eligible {'to own' if owner else 'for'} a group that can hold admin roles: {member} -> {group}"
+                   if eligible else
+                   f"{'Owner' if owner else 'Member'} added to a group that can hold admin roles: {member} -> {group}"),
             summary=f"{factors[0][1]}. Initiated by {who}.",
             occurred_at=when,
-            fields={"Group": group, "Owner" if owner else "Member": member, "Initiated by": who},
-            evidence=[{"Time": timefmt.sortable(when, seconds=True), "Activity": audit.get("activityDisplayName", ""),
-                       "Initiated by": who, "Targets": _targets(audit), "Correlation ID": audit.get("correlationId", "")}],
+            fields={"Group": group, "Owner" if owner else "Member": member, "Initiated by": who,
+                    **({"Through": "PIM for Groups" + (" (eligible)" if eligible else "")} if grant else {})},
+            evidence=[{"Time": timefmt.sortable(parse_time(a["activityDateTime"]), seconds=True),
+                       "Activity": a.get("activityDisplayName", ""), "Initiated by": _initiator(a), "Targets": _targets(a),
+                       "Correlation ID": a.get("correlationId", ""), "Audit ID": a.get("id", "")}
+                      for a in sorted(audits, key=lambda a: a["activityDateTime"], reverse=True)],
             recommendation=("Confirm it was requested and approved. Look at which roles the group holds (Entra ID > "
-                            "Roles and administrators) - they apply to the new member at once."),
+                            "Roles and administrators) - they apply to the new member at once"
+                            + (", or as soon as the eligibility is activated." if eligible else ".")),
             links=[("Open audit logs", AUDIT_URL)],
         )
 
@@ -1645,7 +1879,8 @@ class DirectoryAuditPlugin(Plugin):
         """The password of an account was reset - by an admin, through self-service reset (which asks for the
         person's MFA methods) or on-premises: remediation context, linked to the alerts about the account
         (radar.correlation.RESPONSES). A plain self-service CHANGE is left out on purpose: it only needs the current
-        password, so whoever knows the password can do it - that is no response."""
+        password, so whoever knows the password can do it - that is no response. The same goes for "Change user
+        password" made by the account itself (see _own_change)."""
         upn = next((t.get("userPrincipalName") for t in audit.get("targetResources") or [] if t.get("userPrincipalName")), "")
         when = parse_time(audit["activityDateTime"])
         how = PASSWORD_RESET_ACTIVITIES[(audit.get("activityDisplayName") or "").lower()]
@@ -1697,11 +1932,13 @@ class DirectoryAuditPlugin(Plugin):
         member = next((t.get("userPrincipalName") or t.get("displayName") for t in audit.get("targetResources") or []
                        if str(t.get("type", "")).lower() == "user"), None) or "an account"
         score = (80 if mfa else 60) if added else 15
+        # a group inside an excluded group: excluded through it
+        which = f"{group}, which is inside {info['via']} and so" if info.get("via") else f"{group}, which"
         if mfa:
-            reason = (f"{member} was added to {group}, which is excluded from MFA - it can now sign in with a password only"
+            reason = (f"{member} was added to {which} is excluded from MFA - it can now sign in with a password only"
                       if added else f"{member} was removed from MFA exclusion group {group} (MFA applies again)")
         else:
-            reason = (f"{member} was added to {group}, which is excluded from the Conditional Access policy/policies "
+            reason = (f"{member} was added to {which} is excluded from the Conditional Access policy/policies "
                       f"{policies} - those protections no longer apply to the account"
                       if added else f"{member} was removed from {group} ({policies} apply again)")
         kind = "MFA exclusion group" if mfa else "CA exclusion group"
@@ -1712,7 +1949,8 @@ class DirectoryAuditPlugin(Plugin):
             title=(f"Added to {kind} {group}: {member}" if added else f"Removed from {kind} {group}: {member}"),
             summary=f"{reason}. Initiated by {who}.",
             occurred_at=when,
-            fields={"Group": group, "Excluded from": policies, "Member": member, "Initiated by": who},
+            fields={"Group": group, "Excluded from": policies, "Member": member, "Initiated by": who,
+                    **({"Inside": info["via"]} if info.get("via") else {})},
             evidence=[{"Time": timefmt.sortable(when, seconds=True), "Activity": audit.get("activityDisplayName", ""),
                        "Initiated by": who, "Targets": _targets(audit), "Correlation ID": audit.get("correlationId", "")}],
             recommendation=("Confirm this exclusion was approved and is needed. Every MFA exclusion is a password-only "
@@ -1757,19 +1995,65 @@ class DirectoryAuditPlugin(Plugin):
             ctx.log.warning("Account events for the live map not kept", exc_info=True)
 
     @staticmethod
-    def _fetch(ctx: PluginContext, since, max_pages: int):
-        """Only the categories the rules need (provisioning/sync is most of the volume)."""
-        base = f"activityDateTime ge {graph_time(since)}"
+    def _fetch(ctx: PluginContext, since, max_pages: int, until=None, read: dict | None = None):
+        """Only the categories the rules need (provisioning/sync is most of the volume). ``until``: no later than
+        that (a gap read afterwards). ``read`` is told how the reading went: "cut" when the page limit stopped it with
+        more to come, "first" / "last" the times of the first and the last entry in the order Graph listed them."""
+        base = f"activityDateTime ge {graph_time(since)}" + (f" and activityDateTime le {graph_time(until)}" if until else "")
         cats = " or ".join(f"category eq '{c}'" for c in CATEGORIES)
         try:
-            yield from ctx.graph.get_all("/v1.0/auditLogs/directoryAudits", {"$filter": f"{base} and ({cats})", "$top": "999"},
-                                         max_pages=max_pages)
+            yield from DirectoryAuditPlugin._pages(ctx, {"$filter": f"{base} and ({cats})", "$top": "999"}, max_pages, read)
         except GraphError as exc:
             if exc.status != 400:
                 raise
             ctx.log.warning("Category filter not accepted (%s); fetching all audit events", exc.message)
-            yield from ctx.graph.get_all("/v1.0/auditLogs/directoryAudits", {"$filter": base, "$top": "999"},
-                                         max_pages=max_pages)
+            yield from DirectoryAuditPlugin._pages(ctx, {"$filter": base, "$top": "999"}, max_pages, read)
+
+    @staticmethod
+    def _pages(ctx: PluginContext, params: dict, max_pages: int, read: dict | None):
+        path = "/v1.0/auditLogs/directoryAudits"
+        paged = getattr(ctx.graph, "get_pages", None)  # (a stand-in for Graph may only list the entries)
+        for page in paged(path, params, max_pages=max_pages) if paged else [ctx.graph.get_all(path, params, max_pages=max_pages)]:
+            for audit in page:
+                if read is not None and audit.get("activityDateTime"):
+                    read.setdefault("first", audit["activityDateTime"])
+                    read["last"] = audit["activityDateTime"]
+                yield audit
+            if read is not None and page_cut(page):
+                read["cut"] = True
+
+    @staticmethod
+    def _note_backlog(ctx: PluginContext, start, end, now) -> None:
+        """Audit entries a scan did not read - more than ``max_pages`` at once: remember them as owed, the scans
+        after this one read them (_read_backlog). Moving the bookmark on without that would lose them for good."""
+        start = max(start, now - timedelta(days=BACKLOG_DAYS))
+        if start >= end:
+            return
+        ctx.state.set("audit_backlog", list(ctx.state.get("audit_backlog") or []) + [[start.isoformat(), end.isoformat()]])
+        ctx.log.warning("Audit entries from %s to %s were more than one scan reads: read by the scans after this one",
+                        graph_time(start), graph_time(end))
+
+    def _read_backlog(self, ctx: PluginContext, now) -> list[dict]:
+        """A portion of the audit entries owed from earlier scans (see _note_backlog): the newest gap first,
+        ``backlog_pages_per_run`` pages per scan; what is left of it stays owed. What is older than BACKLOG_DAYS is
+        given up (the audit log keeps 7 to 30 days)."""
+        owed = [list(p) for p in ctx.state.get("audit_backlog") or [] if isinstance(p, (list, tuple)) and len(p) == 2]
+        if not owed:
+            return []
+        start, end = max(parse_time(owed[-1][0]), now - timedelta(days=BACKLOG_DAYS)), parse_time(owed[-1][1])
+        out: list[dict] = []
+        read: dict = {}
+        if start < end:
+            out = list(self._fetch(ctx, start, max(1, int(ctx.settings.get("backlog_pages_per_run", 50))), end, read))
+        owed.pop()
+        if read.get("cut") and read.get("first") and read.get("last"):
+            first, last = parse_time(read["first"]), parse_time(read["last"])
+            rest = (start, last + timedelta(seconds=1)) if last <= first else (last, end)  # (newest first, or oldest)
+            if rest[0] < rest[1]:
+                owed.append([rest[0].isoformat(), rest[1].isoformat()])
+        ctx.state.set("audit_backlog", owed)
+        ctx.log.info("%d audit entr(ies) read afterwards%s", len(out), "; still owed: %d gap(s)" % len(owed) if owed else "")
+        return out
 
     @staticmethod
     def _invite_finding(audit: dict) -> Finding:

@@ -141,7 +141,8 @@ class Tray:
         yield SEP
         newer = a.updates.available
         if newer is not None:
-            yield Item(f"New version {newer.version} available...", self._act(a.open_update_page))
+            # (asks before it updates; a release it cannot install, or the portable copy: the release page)
+            yield Item(f"New version {newer.version} available...", self._act(a.offer_update))
         yield Item("Settings...", self._act(a.show_main, "settings"))
         yield Item("Exit", self._act(a.quit))
 

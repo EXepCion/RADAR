@@ -5,6 +5,7 @@ import json
 import logging
 import sqlite3
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -51,6 +52,20 @@ def _detail(s: SignIn) -> int:
 def _complete(s: SignIn) -> bool:
     """Not a preliminary record: user, country and network are filled in."""
     return bool(s.upn or not s.user_id) and bool(s.country) and bool(s.asn)
+
+
+_RISK_LEVELS = {"low": 1, "medium": 2, "high": 3}
+
+
+def _risk(s: SignIn) -> int:
+    """How risky Entra ID Protection rates a sign-in (0: not at all; a compromise it confirmed is above high)."""
+    return 4 if s.risk_state == "confirmedCompromised" else max(_RISK_LEVELS.get(s.risk_during, 0),
+                                                                 _RISK_LEVELS.get(s.risk_aggregated, 0))
+
+
+def _risk_rose(before: SignIn, now: SignIn) -> bool:
+    """Entra rated the sign-in riskier than when it was stored, or found something more in it."""
+    return _risk(now) > _risk(before) or bool(set(now.risk_events) - set(before.risk_events))
 
 
 def _row(s: SignIn) -> tuple:
@@ -143,6 +158,7 @@ class SignInHistory:
         it was before that write. Only the scans open it to write."""
         self._backfill = False
         self.enriched = 0  # stored rows replaced by a more complete copy (see add)
+        self.rerated = 0   # stored rows Entra rated riskier since (see add)
         self.was_reset = False
         if read_only:
             self._conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=30)
@@ -259,6 +275,10 @@ class SignInHistory:
         UPN, network and location (seen with 50074), or with a preliminary result (50097 "device authentication"
         that becomes 50074 / 500121). A more complete copy, or one with a different result, replaces the stored
         row (counted in ``enriched``) but is not returned as new; a less complete copy never does.
+
+        Entra ID Protection can also rate a sign-in after it was logged (a higher risk, another detection). A copy
+        read again with such a rating puts it on the stored row (counted in ``rerated``) and - with ``unjudged`` - has
+        the sign-in judged again: the rules saw it without that rating. It is not returned as new either.
         """
         if not signins:
             return []
@@ -293,14 +313,17 @@ class SignInHistory:
             keyed.append((key, s))
         stored: dict[str, SignIn] = {k: SignIn.from_json(v[3]) for k, v in rows.items() if v[2] and v[3]}
         incoming = {key: s for key, s in keyed}
-        changed = [k for k, v in rows.items() if k in incoming and k not in stored and incoming[k].error_code != v[1]]
-        for i in range(0, len(changed), 500):  # result changed: load the stored copy to compare (rare)
+        risky = {key for key, s in keyed if _risk(s) or s.risk_events}
+        changed = [k for k, v in rows.items() if k in incoming and k not in stored
+                   and (incoming[k].error_code != v[1] or k in risky)]
+        for i in range(0, len(changed), 500):  # result changed or a risk rating: load the stored copy to compare (rare)
             chunk = changed[i:i + 500]
             for key, data in self._conn.execute(
                     f"SELECT id, data FROM signins WHERE id IN ({','.join('?' * len(chunk))})", chunk):
                 stored[key] = SignIn.from_json(data)
         fresh: dict[str, SignIn] = {}
         richer: dict[str, SignIn] = {}
+        rated: dict[str, SignIn] = {}  # key -> the copy with a risk rating the stored row does not have yet
         for key, s in keyed:
             if key not in rows:
                 fresh.setdefault(key, s)
@@ -310,6 +333,14 @@ class SignInHistory:
             # passed steps than the preliminary one, e.g. 'Previously satisfied' disappears with 50097 -> 50074)
             if base is not None and (_detail(s) > _detail(base) or (s.error_code != base.error_code and _complete(s))):
                 richer[key] = s
+            if key in stored and _risk_rose(stored[key], s):
+                rated[key] = s
+        self.enriched += len(richer)
+        for key, s in rated.items():  # (the rating goes onto the copy that is kept)
+            richer[key] = replace(richer.get(key) or stored[key], risk_during=s.risk_during,
+                                  risk_aggregated=s.risk_aggregated, risk_state=s.risk_state,
+                                  risk_events=list(s.risk_events))
+        self.rerated += len(rated)
         self._conn.executemany(
             "INSERT OR IGNORE INTO signins(id, ts, user_id, ip, country, error_code, interactive, has_geo,"
             " asn, device_id, session_id, app_id, data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -317,14 +348,13 @@ class SignInHistory:
         )
         if unjudged:
             self._conn.executemany("INSERT OR IGNORE INTO unjudged(id, ts) VALUES(?,?)",
-                                   [(key, s.created.timestamp()) for key, s in fresh.items()
+                                   [(key, s.created.timestamp()) for key, s in (*fresh.items(), *rated.items())
                                     if since is None or s.created >= since])
         self._conn.executemany(
             "UPDATE signins SET ts=?, user_id=?, ip=?, country=?, error_code=?, interactive=?, has_geo=?, asn=?,"
             " device_id=?, session_id=?, app_id=?, data=? WHERE id=?",
             [(*_row(s)[1:], key) for key, s in richer.items()],
         )
-        self.enriched += len(richer)
         profile = []
         for s in fresh.values():
             if s.success and s.user_id:
@@ -628,6 +658,19 @@ class SignInHistory:
                    f"AND ip IN ({','.join('?' * len(chunk))})")
             rows.extend(SignIn.from_json(r[0]) for r in self._conn.execute(sql, (user_id, start.timestamp(), end.timestamp(), *chunk)))
         return sorted(rows, key=lambda s: s.created)
+
+    def signins_from(self, start: datetime, end: datetime, ips: Iterable[str] = (), asns: Iterable[int] = ()) -> list[SignIn]:
+        """The stored sign-ins between ``start`` and ``end`` from any of these addresses or networks (any account,
+        any result), oldest first."""
+        found: dict[str, SignIn] = {}
+        for column, values in (("ip", sorted({str(i) for i in ips if i})), ("asn", sorted({int(a) for a in asns if a}))):
+            for i in range(0, len(values), 500):
+                chunk = values[i:i + 500]
+                sql = (f"SELECT id, data FROM signins WHERE ts>=? AND ts<=? "
+                       f"AND {column} IN ({','.join('?' * len(chunk))})")
+                for key, data in self._conn.execute(sql, (start.timestamp(), end.timestamp(), *chunk)):
+                    found.setdefault(key, SignIn.from_json(data))
+        return sorted(found.values(), key=lambda s: s.created)
 
     def network_runs(self, asn: int, user_ids: Iterable[str]) -> list[tuple[SignIn, datetime]]:
         """Runs of activity of these accounts on one network: (first sign-in of the run, its begin)."""

@@ -1,5 +1,8 @@
 """Weak context signals (guest invites, account disables) only alert in combination with other activity."""
+import json
 from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from radar import timefmt
 from radar import correlation
@@ -239,6 +242,140 @@ def test_refused_attempts_after_a_response_leave_it_standing():
     c.ingest("signin_threats", [with_events(50, [(0, "Success"), (65, "Success")], key="session|z")])
     close = [a for a in c.recent(10) if a.key == "session|z"][0]
     assert close.score == 35 and "did NOT" not in close.fields["Response"]
+
+
+@pytest.mark.parametrize("stored_first", ["response", "alert"])
+def test_what_was_done_before_an_alert_began_is_no_response_to_it(stored_first):
+    """A help-desk admin resets the password of an account (Entra logs "sessions revoked" with it) and the person signs
+    in 4 minutes later: that revocation came BEFORE the alert's first sign-in - it is no answer to it, and the sign-ins
+    after it are no sign that "it did not end this". Not linked either way, nothing added or taken off."""
+    c = center()
+    early = revoked(T - timedelta(minutes=4))
+    alert = with_events(60, [(0, "Success"), (20, "Success"), (40, "Success")], key="acctstate|dis|u|d", rule="account_state")
+    for plugin, finding in ([("directory_audit", early), ("signin_threats", alert)] if stored_first == "response"
+                            else [("signin_threats", alert), ("directory_audit", early)]):
+        c.ingest(plugin, [finding])
+    got = [a for a in c.recent(10) if not a.signal][0]
+    assert got.score == 60 and got.severity == Severity.MEDIUM and "Response" not in got.fields
+    assert not any(str(t).startswith(correlation.RESPONSE_PREFIX) for _p, t in got.factors)
+    signal = [a for a in c.recent(10) if a.signal == "sessions_revoked"][0]
+    assert "Related alerts" not in signal.fields
+
+
+def test_an_account_disabled_just_before_its_disabled_sign_in_is_the_cause_not_the_answer():
+    c = center()
+    c.ingest("directory_audit", [disabled(T - timedelta(minutes=2, seconds=36))])
+    c.ingest("signin_threats", [with_events(60, [(0, "Success")], key="acctstate|dis|u|d", rule="account_state")])
+    got = [a for a in c.recent(10) if not a.signal][0]
+    assert got.score == 60 and "Response" not in got.fields
+
+
+def test_a_response_from_the_moment_the_alert_began_counts_and_can_still_fail():
+    # a minute after the first sign-in, and a successful one half an hour later: it did not end it (+15)
+    c = center()
+    c.ingest("signin_threats", [with_events(50, [(0, "Success"), (30, "Success")])])
+    c.ingest("directory_audit", [revoked(T + timedelta(minutes=1))])
+    got = [a for a in c.recent(10) if not a.signal][0]
+    assert got.score == 50 + correlation.CONTINUED_POINTS and "did NOT end it (1 successful sign-in(s) since)" in got.fields["Response"]
+    # nothing after it (a sign-in within minutes of it is not "after": the two logs differ by minutes) - it lowers
+    for at in (timedelta(0), timedelta(minutes=1)):
+        c = center()
+        c.ingest("signin_threats", [with_events(50, [(0, "Success"), (5, "Success")])])
+        c.ingest("directory_audit", [revoked(T + at)])
+        got = [a for a in c.recent(10) if not a.signal][0]
+        assert got.score == 35 and got.fields["Response"].startswith("Sessions revoked") and "did NOT" not in got.fields["Response"]
+
+
+def test_a_false_response_stored_by_an_earlier_version_is_taken_off_at_start():
+    """An alert stored with a "response" from before it began - "did not end this" and +15 - is linked afresh at start:
+    those reasons go, the score comes down by their points, and the alert is no longer shown above its own level."""
+    c = center()
+    c.ingest("directory_audit", [revoked(T - timedelta(minutes=4))])
+    when = timefmt.stamp_year(T - timedelta(minutes=4))
+    own = [60, "Successful sign-in after the account was disabled (token/session still valid?)"]
+    factors = [own,
+               [0, f"{correlation.RESPONSE_PREFIX}sessions revoked {when} by admin@contoso.com - but it did not end this: "
+                   f"3 successful sign-in(s) of this alert came after it"],
+               [correlation.CONTINUED_POINTS, f"{correlation.RESPONSE_PREFIX}the activity {correlation.CONTINUED_MARK} - "
+                                              f"whoever is behind it can still sign in (the password is known, or there is another way in)"]]
+    fields = {"User": "jane.doe@contoso.com",
+              "Response": f"Sessions revoked {when} by admin@contoso.com - did NOT end it (3 successful sign-in(s) since)"}
+    evidence = [{"Result": "Success", "_created": (T + timedelta(minutes=m)).isoformat(), "Sign-in ID": f"s{m}"} for m in (0, 20, 40)]
+    c._store.execute("INSERT INTO alerts(key, plugin_id, rule_id, severity, title, occurred_at, first_seen, last_seen, status, score, "
+                     "factors, subjects, signal, fields, evidence) VALUES('old','signin_threats','account_state',2,"
+                     "'Disabled account signed in: jane.doe@contoso.com',?,?,?,'active',75,?,'[\"jane.doe@contoso.com\"]','',?,?)",
+                     (T.isoformat(), T.isoformat(), T.isoformat(), json.dumps(factors), json.dumps(fields), json.dumps(evidence)))
+    assert [a for a in c.recent(10) if a.key == "old"][0].severity == Severity.HIGH   # (shown above its level: "continued")
+    assert c.relink_responses() == 0
+    old = [a for a in c.recent(10) if a.key == "old"][0]
+    assert old.score == 60 and old.factors == [tuple(own)] and "Response" not in old.fields
+    assert old.severity == Severity.MEDIUM and old.fields["User"] == "jane.doe@contoso.com"
+
+
+def test_an_alert_begins_with_its_earliest_event_also_one_read_late():
+    """A sign-in read late (Entra delivers it an hour later, or a page limit left it for the next scan) is added to the
+    alert it belongs to - an EARLIER event than the alert began with. The alert begins with it from then on: a response
+    between the two is a response to it."""
+    c = center()
+    c.ingest("signin_threats", [with_events(60, [(0, "Success")], key="acctstate|dis|u|d", rule="account_state")])
+    c.ingest("directory_audit", [revoked(T - timedelta(minutes=5))])      # before the first event known so far
+    got = [a for a in c.recent(10) if not a.signal][0]
+    assert got.score == 60 and "Response" not in got.fields
+    late = with_events(60, [(-30, "Success"), (0, "Success")], key="acctstate|dis|u|d", rule="account_state")
+    late.occurred_at = T - timedelta(minutes=30)
+    c.ingest("signin_threats", [late])
+    got = c.get(got.id)
+    assert got.when == T - timedelta(minutes=30)
+    # the sign-in 5 minutes after the revocation is within the minutes the two logs differ by: it lowers the risk
+    assert got.score == 45 and got.fields["Response"].startswith("Sessions revoked") and "did NOT" not in got.fields["Response"]
+    signal = [a for a in c.recent(10) if a.signal == "sessions_revoked"][0]
+    assert signal.fields["Related alerts"] == got.title
+    # a finding that begins later (a window that moved on) does not make the alert begin later
+    c.ingest("signin_threats", [with_events(60, [(0, "Success")], key="acctstate|dis|u|d", rule="account_state")])
+    assert c.get(got.id).when == T - timedelta(minutes=30)
+
+
+def test_a_response_that_no_longer_counts_no_longer_names_the_alert():
+    """The response's own entry names the alerts it is linked to - and only those: once it no longer counts for one
+    (the account was enabled again, so "disabled" ended nothing), that alert goes from its list. Another alert of the
+    same name that it still counts for keeps it there."""
+    c = center()
+    c.ingest("signin_threats", [suspicious(score=50, when=T)])
+    c.ingest("directory_audit", [disabled(T + timedelta(hours=6))])
+    signal = [a for a in c.recent(10) if a.signal == "account_disabled"][0]
+    assert signal.fields["Related alerts"] == "Possible session token theft: jane.doe@contoso.com"
+    c.ingest("directory_audit", [Finding(key="enabled|e2", rule_id="guest_invites", severity=Severity.INFO, score=0,
+                                         signal="account_enabled", title="Account enabled: jane.doe@contoso.com",
+                                         occurred_at=T + timedelta(hours=7), subjects=["jane.doe@contoso.com"],
+                                         fields={"Account": "jane.doe@contoso.com"})])
+    assert "Response" not in [a for a in c.recent(10) if not a.signal and a.rule_id == "session_theft"][0].fields
+    assert "Related alerts" not in c.get(signal.id).fields
+    # two alerts of one name, a revocation between them: it counts for the first only - and still names it
+    c = center()
+    c.ingest("signin_threats", [suspicious(score=50, when=T, key="session|a")])
+    c.ingest("directory_audit", [revoked(T + timedelta(hours=1))])
+    c.ingest("signin_threats", [suspicious(score=50, when=T + timedelta(hours=2), key="session|b")])
+    got = {a.key: a for a in c.recent(10)}
+    assert got["session|a"].score == 35 and "Response" not in got["session|b"].fields
+    assert got["revoked|r1"].fields["Related alerts"] == "Possible session token theft: jane.doe@contoso.com"
+
+
+def test_a_link_stored_by_an_earlier_version_is_taken_off_the_response_too():
+    """An earlier version linked a response that came before the alert began, and wrote the alert into the response's
+    entry: linked afresh at start, both sides lose it."""
+    c = center()
+    c.ingest("directory_audit", [revoked(T - timedelta(minutes=4))])
+    signal = [a for a in c.recent(10) if a.signal == "sessions_revoked"][0]
+    title = "Disabled account signed in: jane.doe@contoso.com"
+    c._store.execute("UPDATE alerts SET fields=? WHERE id=?",
+                     (json.dumps({**signal.fields, "Related alerts": f"Risky sign-in: jane.doe@contoso.com\n{title}"}), signal.id))
+    evidence = [{"Result": "Success", "_created": T.isoformat(), "Sign-in ID": "s0"}]
+    c._store.execute("INSERT INTO alerts(key, plugin_id, rule_id, severity, title, occurred_at, first_seen, last_seen, status, score, "
+                     "factors, subjects, signal, fields, evidence) VALUES('old','signin_threats','account_state',2,?,?,?,?,'active',60,"
+                     "'[[60, \"base\"]]','[\"jane.doe@contoso.com\"]','','{}',?)",
+                     (title, T.isoformat(), T.isoformat(), T.isoformat(), json.dumps(evidence)))
+    c.relink_responses()
+    assert c.get(signal.id).fields["Related alerts"] == "Risky sign-in: jane.doe@contoso.com"   # (that one is not about this)
 
 
 def reset(when, user="jane.doe@contoso.com", key="pwreset|p1"):

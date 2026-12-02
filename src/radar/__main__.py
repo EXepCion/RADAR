@@ -277,13 +277,37 @@ def main(argv: list[str] | None = None) -> int:
     app = App()
     instance.listen(lambda: app.show_reminders_from_tray(), app.stop_event)
     app.run()
-    if app.restart_requested:
-        import subprocess
+    after_run(app)
+    return 0
 
+
+def after_run(app, popen=None) -> None:
+    """The last thing RADAR does, once its main loop has ended: start the installer Update now downloaded and
+    checked, or RADAR again (a fresh start). Not earlier: the loop does not end while a question is open, and the
+    installer waits only a minute for RADAR to be gone. When the installer cannot be started, RADAR starts again -
+    and the note left in the updates folder tells that start what happened."""
+    import subprocess
+
+    from . import startup, updater
+
+    log = logging.getLogger("radar")
+    popen = popen or subprocess.Popen
+    restart = bool(app.restart_requested)
+    pending = getattr(app, "pending_install", None)
+    if pending is not None:
+        setup, version = pending
+        try:
+            updater.start_installer(setup, version, autostart=startup.is_enabled(), popen=popen)
+        except updater.UpdateError:
+            log.warning("Update to %s: the installer could not be started; RADAR starts again", version)
+            restart = True
+        else:
+            log.info("Update to %s: the installer runs; it starts RADAR again when it is done", version)
+            return
+    if restart:
         command = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "radar"]
         log.info("Restarting")
-        subprocess.Popen(command + ["--restarted"], close_fds=True)
-    return 0
+        popen(command + ["--restarted"], close_fds=True)
 
 
 if __name__ == "__main__":

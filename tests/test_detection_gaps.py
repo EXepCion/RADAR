@@ -47,14 +47,17 @@ def test_unanswered_prompts_are_judged_by_where_they_came_from(history):
     assert theirs.score == sum(p for p, _ in theirs.factors) and mine.rule_id == theirs.rule_id == "mfa_fatigue"
 
 
-def test_a_denied_prompt_counts_and_a_completed_sign_in_takes_away(history):
+def test_a_denied_prompt_counts_and_a_sign_in_completed_from_elsewhere_adds(history):
     bob = person(history, 2)
     rows = [make_signin(i, **bob, error_code=500121, number_match="numberMatchDeny", **ELSEWHERE) for i in range(3)]
     plain = rules.mfa_fatigue(context(history, rows))[0]
     assert any(p == 15 and "DENIED" in r for p, r in plain.factors)
+    # completed from where the prompts came from - no address of bob's own: whoever sent them got in (from his own
+    # address it still takes 15 off: test_attacker_discounts)
     history.add([make_signin(10, **bob, **ELSEWHERE)])
     done = rules.mfa_fatigue(context(history, rows))[0]
-    assert any(p == -15 and "completed from the same address" in r for p, r in done.factors) and done.score < plain.score
+    assert any(p == 15 and "completed from the same address" in r and "not the account's own" in r
+               for p, r in done.factors) and done.score >= plain.score and "got in" in done.summary
 
 
 # ------------------------------------------------------------------ password proven by the steps of the entry
@@ -129,9 +132,13 @@ def test_what_is_not_an_unfamiliar_sign_in(history):
     alice = person(history, 1)
     fresh = dict(auth_methods=["Password", "Mobile app notification"])
     known_client = dict(ELSEWHERE, os="Windows10", browser="Edge 141.0")
-    assert unfamiliar(history, make_signin(60, **alice, **fresh, **known_client)) == []            # their kind of client
+    # their kind of client and their provider pass nothing over (a proxy passes the browser string on, a residential
+    # proxy can be had with the person's own provider): judged, the client counting for little, the provider as usual
+    proxy = unfamiliar(history, make_signin(60, **alice, **fresh, **known_client))
+    assert len(proxy) == 1 and any(p == -5 and "Known kind of client" in r for p, r in proxy[0].factors)
     assert unfamiliar(history, make_signin(61, **alice, auth_methods=["Previously satisfied"], **ELSEWHERE)) == []
-    assert unfamiliar(history, make_signin(62, **alice, **fresh, **dict(ELSEWHERE, asn=812))) == []  # their network
+    provider = unfamiliar(history, make_signin(62, **alice, **fresh, **dict(ELSEWHERE, asn=812)))
+    assert len(provider) == 1 and provider[0].severity <= Severity.LOW
     assert unfamiliar(history, make_signin(63, **alice, **fresh, device_id="lap1", **ELSEWHERE)) == []
     assert unfamiliar(history, make_signin(64, **alice, **fresh, **dict(ELSEWHERE, country="NL"))) == []  # new_country's
     assert unfamiliar(history, make_signin(65, **alice, **fresh, error_code=50126, **ELSEWHERE)) == []

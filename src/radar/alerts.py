@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from . import correlation
+from . import chains, correlation
 from . import quiet as quiet_rules
 from .plugin_api import Finding, Severity
 from .store import Store
@@ -144,6 +144,48 @@ def _evidence_sig(row: dict) -> str:
     return json.dumps(row, sort_keys=True)
 
 
+REOPENED_FIELD = "Came back for"
+# What an alert keeps of its fields when a newer verdict is taken over (a later finding as high or higher, a
+# reassessment): every other field is the new finding's - a line of the old verdict the new one no longer carries
+# would contradict it. Kept are what the alert store writes into the alert itself, which no finding carries (a
+# response on record, a correlation, the note of a rule switched off, why it came back, was merged, reassessed or
+# closed - and on a response's own entry the alerts it answers) ...
+KEPT_FIELDS = ("Response", "Correlated with", "Related signals", "Related alerts", quiet_rules.NOTE_FIELD,
+               REOPENED_FIELD, "Merged into", "Reassessed", "Closed",
+               # ... and the known attacker addresses among the alert's evidence: the evidence is collected over the
+               # scans, and they tie the alert to its incident and to the attacks across accounts (incidents.links,
+               # chains.tied_accounts) - a later scan that saw only the sign-ins of its own window names none. (A
+               # finding that names some names its own.)
+               chains.ATTACKER_ADDRESS_FIELD)
+
+
+#: what the store writes when an alert leaves the reminders - another alert took its place (_supersede), a chain no
+#: longer holds (settle_summaries), RADAR closed a Low alert (close_stale). An alert that is a reminder again (active,
+#: or snoozed) carries none of them: they are no longer true - and one that says "Merged into" is no part of an
+#: incident (incidents._relevant).
+ENDED_NOTES = ("Merged into", "Reassessed", "Closed")
+
+
+def _open_again(fields: dict[str, str]) -> dict[str, str]:
+    """The fields of an alert that is a reminder (again): without the notes of a state it has left (ENDED_NOTES)."""
+    return {k: v for k, v in fields.items() if k not in ENDED_NOTES}
+
+
+def _taken_over(old: dict[str, str], new: dict[str, str]) -> dict[str, str]:
+    """The fields of an alert that takes over a newer verdict: the new finding's, in its order, then what the alert
+    keeps of its own (KEPT_FIELDS) that the new finding does not carry."""
+    return {**new, **{k: v for k, v in old.items() if k in KEPT_FIELDS and k not in new}}
+
+
+def _unheld(old: list[dict], new: list[dict]) -> list[dict]:
+    """The rows of ``new`` that ``old`` does not hold, by their log entry's id (see _evidence_sig). A row stored
+    before rows carried that id is the same row without it: an update does not make what was seen look new."""
+    held = {_evidence_sig(r) for r in old}
+    return [r for r in new if _evidence_sig(r) not in held
+            and json.dumps({k: v for k, v in r.items() if k not in EVIDENCE_ID_FIELDS and not k.startswith("_")},
+                           sort_keys=True) not in held]
+
+
 def _merge_evidence(old: list[dict], new: list[dict], drop: set[str] | frozenset[str] = frozenset()) -> list[dict]:
     """New rows first, then old rows not in ``new`` (and not in ``drop``), newest first, capped."""
     seen: set[str] = set(drop)
@@ -202,6 +244,10 @@ class AlertCenter:
                 new_sev = max(old_sev, sev)
                 status, snooze_until = old.status, row["snooze_until"]
                 escalated = sev > old_sev and sev >= min_severity and not f.signal
+                # a decision the user has not seen yet (the same admin's next role assignment that day): what the
+                # alert already holds - the same entries read again - brings nothing back
+                fresh = (_unheld(old.evidence, f.evidence) if f.new_entries_reopen and not f.signal
+                         and old.status in (DISMISSED, SNOOZED) and new_sev >= min_severity else [])
                 touched.append(old.id)
                 if f.signal:
                     # a signal only becomes active through correlation; a finding that used to be an alert and is a
@@ -211,26 +257,41 @@ class AlertCenter:
                         if old.status in (ACTIVE, SNOOZED):
                             status, snooze_until = MUTED, None
                 elif off is None and ((old.status in (DISMISSED, SNOOZED, ACTIVE) and escalated)
-                                      or (old.status == MUTED and sev >= min_severity)):
-                    # got worse (or crossed the notification threshold): back on screen with attention - a snooze
-                    # ends early, a dismissed reminder returns, an open one is shown again (it may be hidden)
+                                      or (old.status == MUTED and sev >= min_severity) or fresh):
+                    # got worse (or crossed the notification threshold, or holds a decision not seen yet): back on
+                    # screen with attention - a snooze ends early, a dismissed reminder returns, an open one is shown
+                    # again (it may be hidden)
                     status, snooze_until = ACTIVE, None
                     popped.append(old.id)
                     self._store.execute("UPDATE alerts SET seen_at=NULL WHERE id=?", (old.id,))
                 # the explanation of the highest score is kept: its title, summary, factors - and its fields, which
-                # name what the score is about (a lower finding's "Risk score 0/100" under a score of 100 contradicts it)
+                # name what the score is about (a lower finding's "Risk score 0/100" under a score of 100 contradicts it).
+                # A newer one as high or higher is the explanation from now on, with its fields only: what the old one
+                # said and it no longer does would contradict it (what the store wrote itself stays: KEPT_FIELDS)
                 keep_new = score >= old.score
-                fields = dict(old.fields)
                 if keep_new:
-                    fields.update(f.fields)
-                elif quiet_rules.NOTE_FIELD in f.fields:
-                    fields[quiet_rules.NOTE_FIELD] = f.fields[quiet_rules.NOTE_FIELD]
+                    fields = _taken_over(old.fields, f.fields)
+                else:
+                    fields = dict(old.fields)
+                    if quiet_rules.NOTE_FIELD in f.fields:
+                        fields[quiet_rules.NOTE_FIELD] = f.fields[quiet_rules.NOTE_FIELD]
                 if off is None:
                     fields.pop(quiet_rules.NOTE_FIELD, None)  # no longer switched off (or worse than what was)
+                if status in (ACTIVE, SNOOZED):  # a reminder (again): that it was merged, reassessed, closed is past
+                    fields = _open_again(fields)
+                if fresh and status == ACTIVE:  # what it came back for (its title may still name the first decision)
+                    fields[REOPENED_FIELD] = (f"{len(fresh)} entr{'y' if len(fresh) == 1 else 'ies'} it did not hold when "
+                                              f"it was {'dismissed' if old.status == DISMISSED else 'snoozed'}: "
+                                              + "; ".join(" ".join(str(r[k]) for k in ("Time", "Activity", "Targets")
+                                                                   if r.get(k)) for r in fresh[:3])
+                                              + (" ..." if len(fresh) > 3 else ""))
                 merged_subjects = sorted(set(old.subjects) | set(correlation.subjects_from({**fields, **f.fields}, f.subjects)))
                 if merged_subjects != sorted(old.subjects):  # e.g. alerts created before a field was renamed
                     self._store.execute("UPDATE alerts SET subjects=? WHERE id=?", (json.dumps(merged_subjects), old.id))
-                occurred = old.occurred_at or f.occurred_at
+                # an alert begins with its earliest event - also one read late (a later scan adds an earlier sign-in):
+                # what is linked as a response to it counts from there (_apply_responses)
+                occurred = (min(_parse(_iso(old.occurred_at)), _parse(_iso(f.occurred_at))) if old.occurred_at and f.occurred_at
+                            else old.occurred_at or f.occurred_at)
                 self._store.execute(
                     "UPDATE alerts SET severity=?, title=?, summary=?, recommendation=?, fields=?, evidence=?,"
                     f" links=?, occurred_at=?, last_seen=?, {STATUS_IF_UNCHANGED}, {SNOOZE_IF_UNCHANGED}, score=?,"
@@ -383,13 +444,16 @@ class AlertCenter:
             return sum(1 for i in ids if self._apply_responses(i, wake=False)[0])
 
     @staticmethod
-    def _since(alert: Alert, when: datetime) -> tuple[int, int]:
-        """Events of the alert after ``when``: (successful sign-ins, refused attempts)."""
+    def _since(alert: Alert, when: datetime, account: str = "") -> tuple[int, int]:
+        """Events of the alert after the response at ``when``: (successful sign-ins, refused attempts). What lies within
+        RESPONSE_SLACK_MINUTES after it does not count as after it: the two logs do not agree to the minute.
+        ``account``: only that account's (an alert about several accounts, a response about one of them - what the
+        others did says nothing about it)."""
         after = when + timedelta(minutes=correlation.RESPONSE_SLACK_MINUTES)
         ok = refused = 0
         for row in alert.evidence:
             at = _parse(row.get("_created"))
-            if at is None or at <= after:
+            if at is None or at <= after or (account and str(row.get("User", "")).strip().lower() != account):
                 continue
             if str(row.get("Result", "")).strip().lower().startswith("success"):
                 ok += 1
@@ -398,18 +462,28 @@ class AlertCenter:
         return ok, refused
 
     def _apply_responses(self, alert_id: int, wake: bool = True) -> tuple[bool, bool]:
-        """Responses on record about the alert's account that came after the alert began: each is listed with the
-        alert ("Response"), and the response's own entry names the alert. A response lowers the risk score - unless
-        successful sign-ins of the alert came after it: then it did not end this, counts for nothing, and the score
-        goes UP (whoever is behind it can still get in). Refused attempts after a response change nothing.
+        """Responses on record about the alert's account that came at or after the moment the alert began: each is
+        listed with the alert ("Response"), and the response's own entry names the alert. A response lowers the risk
+        score - unless successful sign-ins of the alert came after it: then it did not end this, counts for nothing,
+        and the score goes UP (whoever is behind it can still get in). Refused attempts after a response change nothing.
 
-        Worked out afresh every time (the rule's own score and factors come back with each scan).
+        What was done before the alert's first event is no answer to it - it is what came before, often its cause (a
+        password reset, and the person signs in minutes later; an account disabled, and then a sign-in "while
+        disabled") - and the sign-ins of the alert all come after it: linked, it would read as "did not end this".
+
+        An alert about several accounts is answered by what was done about all of them - or, when it names the accounts
+        to secure (correlation.SECURE_FIELD: a slow spray's that got past the password), about each of those: the
+        points count once, when every one of them has that response and it ended this for each (only that account's
+        sign-ins after its own response say it did not); until then it is listed with who is done and who is still open.
+
+        Worked out afresh every time (the rule's own score and factors come back with each scan): an alert that carries
+        a response that no longer counts loses it, with its points.
         Returns (a response is linked, the alert came back on screen because the response did not end it)."""
         row = self._store.query_one("SELECT * FROM alerts WHERE id=?", (alert_id,))
         if row is None or row["signal"] or row["plugin_id"] == SYSTEM_PLUGIN:
             return False, False
         alert = Alert.from_row(row)
-        began = alert.when - timedelta(minutes=correlation.RESPONSE_SLACK_MINUTES)
+        began = alert.when
         about = self._alerts_about(alert.subjects, alert.id)
         for rule in correlation.RESPONSES:  # responses about the same thing (a device), whoever it belongs to
             value = str(alert.fields.get(rule.same) or "") if rule.same else ""
@@ -419,6 +493,10 @@ class AlertCenter:
                           if o.signal == rule.signal and o.id not in known]
         latest: dict[str, Alert] = {}  # one per kind of response: the most recent
         accounts = {s for s in alert.subjects if "@" in s}
+        # An alert that names the accounts a response must cover (a slow spray: those that got past the password): per
+        # kind of response, the most recent for each of them - what was done about its other accounts does not count
+        secure = correlation.accounts_to_secure(alert.fields)
+        each: dict[str, dict[str, Alert]] = {}
         for other in about:
             rule = correlation.RESPONSE_SIGNALS.get(other.signal)
             if rule is None or not rule.answers(alert.rule_id, alert.title):
@@ -426,9 +504,18 @@ class AlertCenter:
             if rule.same:
                 if not alert.fields.get(rule.same) or str(other.fields.get(rule.same) or "") != str(alert.fields[rule.same]):
                     continue  # about another device (or the alert names none)
-            elif len(accounts) > 1 and not accounts <= set(other.subjects):
+            elif secure is None and len(accounts) > 1 and not accounts <= set(other.subjects):
                 continue  # an alert about several accounts is not answered by what was done about one of them
             if not (began <= other.when <= alert.when + timedelta(days=rule.days)):
+                continue
+            if secure is not None and not rule.same:
+                for account in sorted(secure & set(other.subjects)):
+                    if rule.undone_by and any(x.signal == rule.undone_by and x.when > other.when and account in x.subjects
+                                              for x in about):
+                        continue  # taken back since (that account was enabled again)
+                    done = each.setdefault(other.signal, {})
+                    if account not in done or other.when > done[account].when:
+                        done[account] = other
                 continue
             if rule.undone_by and any(x.signal == rule.undone_by and x.when > other.when for x in about):
                 continue  # taken back since (the account was enabled again)
@@ -452,11 +539,53 @@ class AlertCenter:
                 since = f" ({refused} attempt(s) since, all refused)" if refused else ""
                 added.append((rule.points, correlation.RESPONSE_PREFIX + rule.text.format(when=when, by=by) + since))
                 lines.append(f"{rule.label} {when} by {by}{since}")
-            note = f"{alert.title}"
+            self._name_alert(other, alert.title)
+        for kind, done in sorted(each.items(), key=lambda kv: max(o.when for o in kv[1].values())):
+            # Its points once, and only when every account to secure has it and it ended this for each; the others
+            # are listed with who is done and who is still open
+            rule = correlation.RESPONSE_SIGNALS[kind]
+            standing, failed = [], []
+            for account, other in sorted(done.items()):
+                when, by = f"{timefmt.stamp_year(other.when)}", other.fields.get("Initiated by") or "unknown"
+                ok, refused = self._since(alert, other.when, account)
+                if ok:
+                    continued += ok
+                    failed.append(account)
+                    added.append((0, f"{correlation.RESPONSE_PREFIX}{rule.label.lower()} for {account} ({when} by {by}) - "
+                                     f"but it did not end this: {ok} successful sign-in(s) of that account came after it"))
+                    lines.append(f"{rule.label} {when} by {by} ({account}) - did NOT end it ({ok} successful sign-in(s) since)")
+                else:
+                    since = f"; {refused} attempt(s) since, all refused" if refused else ""
+                    standing.append(f"{account} ({when} by {by}{since})")
+                    lines.append(f"{rule.label} {when} by {by} ({account}{since})")
+                self._name_alert(other, alert.title)
+            still = sorted(secure - set(done))
+            if standing and not still and not failed:
+                added.append((rule.points, f"{correlation.RESPONSE_PREFIX}{rule.label.lower()} for {', '.join(standing)} - "
+                                           f"{rule.effect}"))
+            elif standing:
+                added.append((0, f"{correlation.RESPONSE_PREFIX}{rule.label.lower()} for {', '.join(standing)} - "
+                                 + (f"not yet for {', '.join(still)}; it counts once every account to secure has it"
+                                    if still else "it counts for nothing while it did not end this for every account")))
+            if still:
+                lines.append(f"{rule.label} not yet: {', '.join(still)}")
+        # A response that names this alert but no longer counts for it (taken back, from before the alert began, or
+        # no longer the latest of its kind) stops naming it - unless another alert of the same name lists it still
+        linked = {o.id for o in latest.values()} | {o.id for done in each.values() for o in done.values()}
+        for other in about:
+            rule = correlation.RESPONSE_SIGNALS.get(other.signal)
+            notes = str(other.fields.get("Related alerts") or "").split("\n")
+            if rule is None or other.id in linked or alert.title not in notes:
+                continue
+            listed = f"{rule.label} {timefmt.stamp_year(other.when)} by {other.fields.get('Initiated by') or 'unknown'}"
+            if any(o.title == alert.title and not o.signal and listed in str(o.fields.get("Response") or "") for o in about):
+                continue
             theirs = dict(other.fields)
-            if note not in theirs.get("Related alerts", ""):
-                theirs["Related alerts"] = "\n".join(x for x in (theirs.get("Related alerts"), note) if x)
-                self._store.execute("UPDATE alerts SET fields=? WHERE id=?", (json.dumps(theirs), other.id))
+            if any(n != alert.title for n in notes if n):
+                theirs["Related alerts"] = "\n".join(n for n in notes if n and n != alert.title)
+            else:
+                theirs.pop("Related alerts", None)
+            self._store.execute("UPDATE alerts SET fields=? WHERE id=?", (json.dumps(theirs), other.id))
         if continued:
             added.append((correlation.CONTINUED_POINTS,
                           f"{correlation.RESPONSE_PREFIX}the activity {correlation.CONTINUED_MARK} - whoever is behind it "
@@ -469,6 +598,8 @@ class AlertCenter:
         score = max(0, min(100, base_score + sum(p for p, _t in added)))
         factors = own + added
         woke = bool(continued) and not was_continuing and wake and alert.status in (DISMISSED, SNOOZED)
+        if woke:  # back among the reminders: that RADAR closed it is past
+            fields = _open_again(fields)
         if score != alert.score or factors != list(alert.factors) or fields != alert.fields or woke:
             back = (int(woke), alert.status)  # (only from the status it was read in: see STATUS_IF_UNCHANGED)
             self._store.execute(
@@ -477,6 +608,14 @@ class AlertCenter:
                 "status=CASE WHEN ? AND status=? THEN ? ELSE status END WHERE id=?",
                 (score, json.dumps([list(x) for x in factors]), json.dumps(fields), *back, *back, *back, ACTIVE, alert_id))
         return bool(added), woke
+
+    def _name_alert(self, response: Alert, title: str) -> None:
+        """The response's own entry names the alert it is linked to (under "Related alerts", once)."""
+        theirs = dict(response.fields)
+        if title not in str(theirs.get("Related alerts") or "").split("\n"):
+            theirs["Related alerts"] = "\n".join(x for x in (theirs.get("Related alerts"), title) if x)
+            response.fields = theirs  # (one response for several accounts of the alert: named once)
+            self._store.execute("UPDATE alerts SET fields=? WHERE id=?", (json.dumps(theirs), response.id))
 
     # -------------------------------------------------------- correlation
     def correlate_all(self) -> list[Alert]:
@@ -569,6 +708,8 @@ class AlertCenter:
         fields = dict(sig.fields)
         fields["Correlated with"] = "\n".join(partners)
         activate = sig.status == MUTED and score >= 25
+        if activate or sig.status in (ACTIVE, SNOOZED):
+            fields = _open_again(fields)
         if score == sig.score and factors == [tuple(x) for x in sig.factors] and fields == sig.fields and not activate:
             return False
         self._store.execute(
@@ -591,8 +732,9 @@ class AlertCenter:
             before = Alert.from_row(row)
             sev = Severity.parse(f.severity)
             status = before.status if sev >= min_severity else MUTED
-            fields = dict(before.fields)
-            fields.update(f.fields)
+            fields = _taken_over(before.fields, f.fields)  # (the new explanation's, and what the store wrote itself)
+            if status != MUTED:  # (still a reminder: an earlier version may have left it a note of a state it had left)
+                fields = _open_again(fields)
             evidence = before.evidence
             if f.evidence:
                 # An old row inside the time span the new evidence covers, but left out, was excluded on purpose
@@ -710,13 +852,22 @@ class AlertCenter:
                                 (DISMISSED, now, int(i)))
 
     def reactivate(self, ids: Iterable[int]) -> int:
-        """Put dismissed, snoozed or logged-only alerts back among the reminders, marked as new (unseen).
-        Returns how many changed. (System notes are left alone: they come and go with their cause.)"""
+        """Put dismissed, snoozed or logged-only alerts back among the reminders, marked as new (unseen) - without
+        the note of why they had left them (ENDED_NOTES). Returns how many changed. (System notes are left alone: they
+        come and go with their cause.)"""
         changed = 0
         for i in ids:
+            row = self._store.query_one("SELECT fields FROM alerts WHERE id=?", (int(i),))
+            if row is None:
+                continue
+            fields = json.loads(row["fields"] or "{}")
+            cleaned = _open_again(fields)
+            # (the user's window does not wait for a scan: the fields are only written if no scan wrote them meanwhile)
             changed += self._store.execute(
-                "UPDATE alerts SET status=?, dismissed_at=NULL, snooze_until=NULL, seen_at=NULL "
-                "WHERE id=? AND status IN (?,?,?) AND plugin_id<>?", (ACTIVE, int(i), DISMISSED, SNOOZED, MUTED, SYSTEM_PLUGIN))
+                "UPDATE alerts SET status=?, dismissed_at=NULL, snooze_until=NULL, seen_at=NULL, "
+                "fields=CASE WHEN fields=? THEN ? ELSE fields END WHERE id=? AND status IN (?,?,?) AND plugin_id<>?",
+                (ACTIVE, row["fields"], json.dumps(cleaned) if cleaned != fields else row["fields"], int(i),
+                 DISMISSED, SNOOZED, MUTED, SYSTEM_PLUGIN))
         return changed
 
     def dismiss_all(self) -> None:

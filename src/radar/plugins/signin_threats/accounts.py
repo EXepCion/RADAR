@@ -10,15 +10,26 @@ import json
 import logging
 import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
-from ... import entra
+from ... import account_events, correlation, entra, timefmt
 from .models import graph_time, parse_time
 
 log = logging.getLogger(__name__)
+
+# The audit log and the sign-in log do not agree to the minute (correlation.RESPONSE_SLACK_MINUTES): a successful
+# sign-in logged this little before the moment the audit log gives for enabling the account came after it - it could
+# not have got through earlier. (The person signing in the minute the help desk says "done" is no disabled account.)
+# The other way round the same: one logged this little after "Account disabled" is a race (a token in use that very
+# moment), not a disabled account signing in.
+ENABLED_SLACK = timedelta(minutes=correlation.RESPONSE_SLACK_MINUTES)
+# what the audit watch keeps of an account being enabled or disabled (radar.account_events)
+ENABLED, DISABLED = "Account enabled", "Account disabled"
+# what is learned after the copy was read: kept in the file beside the accounts, never in them (AccountDirectory.save)
+_BESIDE = {"beside": True}
 
 TOP_ROLES = {"global administrator", "privileged role administrator", "privileged authentication administrator",
              "security administrator", "conditional access administrator", "hybrid identity administrator",
@@ -48,6 +59,76 @@ class AccountInfo:
     mfa_registered: bool | None = None  # any MFA method registered (registration report); None = unknown
     mfa_methods: list[str] = field(default_factory=list)
     licenses: list[str] = field(default_factory=list)  # product names of the assigned licences (skuPartNumber)
+    # What is known of the account's state since the copy was read - gone with the next full read. ``enabled`` is the
+    # state as last known (the copy's, or what Entra said since); these say how it got there:
+    # enabled when the copy was read (None: as ``enabled`` - nothing learned since)
+    at_sync: bool | None = field(default=None, compare=False, repr=False, metadata=_BESIDE)
+    # what Entra said when it was asked again: (when, enabled)
+    checked: tuple[datetime, bool] | None = field(default=None, compare=False, repr=False, metadata=_BESIDE)
+    # "Account enabled" / "Account disabled" the audit watch logged after the copy was read: (when, enabled), oldest
+    # first (AccountDirectory.learn - read from the audit watch's own file every time, never kept with the accounts)
+    changes: tuple[tuple[datetime, bool], ...] = field(default=(), compare=False, repr=False, metadata=_BESIDE)
+
+    def state_at(self, when: datetime) -> bool | None:
+        """Enabled (True) or disabled (False) at that moment - None: not known. The one place this is worked out.
+
+        A walk from the state the copy was read in, through what the audit watch logged since, oldest first, and what
+        Entra said when it was asked again (the state at that moment). Where two of them do not fit together - Entra
+        says enabled and no "Account enabled" is on file (the audit log comes minutes to an hour late, or the audit
+        watch is off); a "disabled" after a copy that said disabled - a change between them is missing, and nobody
+        knows when it was: the time between the two is not known. Within ENABLED_SLACK of a change the account counts
+        as enabled: the two logs do not agree to the minute. (The copy cannot say since when an account it found
+        disabled was: before the copy was read it counts in the copy's state - see AccountDirectory.disabled_at for
+        what is certain.)"""
+        state = self.enabled if self.at_sync is None else self.at_sync
+        known, begin, begin_change = True, None, False   # (the stretch ``when`` lies in: its start and what began it)
+        end, end_change = None, False
+        points = [(t, on, True) for t, on in self.changes] + ([(*self.checked, False)] if self.checked else [])
+        for t, on, change in sorted(points, key=lambda p: p[0]):
+            # what the point says the state was until it: a change - the other one; Entra's answer - the same
+            if state != ((not on) if change else on):
+                known = False   # (a change is missing in this stretch)
+            if when < t:
+                end, end_change = t, change
+                break
+            state, known, begin, begin_change = on, True, t, change
+        if not known:
+            return None
+        if state:
+            return True
+        if begin_change and when <= begin + ENABLED_SLACK:   # right after "Account disabled": a race
+            return True
+        if end_change and when >= end - ENABLED_SLACK:       # right before "Account enabled": after it
+            return True
+        return False
+
+    def disabled_at(self, when: datetime) -> bool:
+        """Was the account disabled at that moment, as far as this copy knows (state_at)? For the account's own reasons
+        on a sign-in; whether a rule may say "disabled account signed in" is AccountDirectory.disabled_at."""
+        return self.state_at(when) is False
+
+    @property
+    def latest(self) -> bool:
+        """Enabled after the last that is known of it - the copy, the audit watch's events, Entra's answer (state_at)."""
+        return self.state_at(datetime.max.replace(tzinfo=timezone.utc)) is not False
+
+    @property
+    def enabled_again(self) -> datetime | None:
+        """Disabled when the copy was read and enabled now: the moment the audit watch logged for that (None: not
+        enabled again - or not known when)."""
+        if self.at_sync is not False or not self.enabled:
+            return None
+        last = max((t for t, on in self.changes if on), default=None)
+        return last if last is not None and not any(t > last and not on for t, on in self.changes) else None
+
+    def learned(self, enabled: bool, checked_at: datetime | None = None) -> None:
+        """The account is enabled / disabled now: Entra said so at ``checked_at`` - or, when Entra could not be asked,
+        the audit watch's events do (None). What the copy said when it was read is kept for state_at."""
+        if self.at_sync is None:
+            self.at_sync = self.enabled
+        if checked_at is not None:
+            self.checked = (checked_at, enabled)
+        self.enabled = enabled
 
     @property
     def room(self) -> bool:
@@ -92,7 +173,10 @@ class AccountInfo:
         roles = self.roles + [f"{r} (PIM)" for r in self.pim_roles if r not in self.roles]
         if roles:
             parts.append("admin: " + ", ".join(roles[:3]))
-        parts.append("enabled" if self.enabled else "DISABLED")
+        # (enabled again since the copy was read: said, or an alert about a sign-in from before that would contradict it)
+        again = self.enabled_again
+        parts.append(("enabled again" + (f" {timefmt.stamp(again)}" if again else "") if self.at_sync is False else "enabled")
+                     if self.enabled else "DISABLED")
         if self.user_type and self.user_type != "Member":
             parts.append(self.user_type.lower())
         if self.created:
@@ -120,9 +204,46 @@ class AccountDirectory:
     def mfa_excluded(self) -> list[AccountInfo]:
         return sorted((a for a in self.accounts.values() if a.mfa_excluded), key=lambda a: a.upn.lower())
 
+    def disabled_at(self, acct: AccountInfo | None, when: datetime) -> bool:
+        """Was the account certainly disabled at that moment - the one place this is decided before a rule says so.
+        Only a moment after the copy was read counts: before it, the copy does not know since when the account was
+        disabled. After it: what AccountInfo.state_at works out from the copy, the audit watch's events since and
+        what Entra said when it was asked again."""
+        return bool(acct and self.synced_at and when > self.synced_at and acct.state_at(when) is False)
+
+    def unknown_at(self, acct: AccountInfo | None, when: datetime) -> bool:
+        """After the copy was read, and nobody knows yet whether the account was enabled at that moment (a change that
+        is not on file yet: AccountInfo.state_at)."""
+        return bool(acct and self.synced_at and when > self.synced_at and acct.state_at(when) is None)
+
+    def learn(self, events: Iterable[dict]) -> None:
+        """What the audit watch logged of accounts being enabled and disabled after the copy was read (radar.
+        account_events): each account gets its own, oldest first - in place of what it had."""
+        seen: dict[str, list[tuple[datetime, bool]]] = {}
+        for e in events:
+            user_id = str(e.get("user_id") or "")
+            if e.get("kind") != "account" or e.get("title") not in (ENABLED, DISABLED) or user_id not in self.accounts:
+                continue
+            try:
+                when = parse_time(str(e["ts"]))
+            except (KeyError, ValueError):
+                continue  # (a line the file should not hold decides nothing)
+            if self.synced_at and when > self.synced_at:
+                seen.setdefault(user_id, []).append((when, e["title"] == ENABLED))
+        for user_id, acct in self.accounts.items():
+            acct.changes = tuple(sorted(seen.get(user_id, ())))
+
     # -------------------------------------------------------- persistence
+    @staticmethod
+    def events_path(path: Path) -> Path:
+        """Where the audit watch keeps its account events, seen from the copy of the accounts (both plugins' folders
+        lie side by side)."""
+        return Path(path).parent.parent / account_events.PLUGIN / account_events.FILE
+
     @classmethod
     def load(cls, path: Path) -> "AccountDirectory":
+        """The copy as saved - with what was learned since it was read, and the audit watch's account events (read
+        afresh from its file: every reader works out an account's state from the same, see AccountInfo.state_at)."""
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -131,17 +252,38 @@ class AccountDirectory:
                         parse_time(data["synced_at"]) if data.get("synced_at") else None,
                         data.get("exclusion_groups", {}), data.get("policies", []), data.get("breakglass_groups", []))
         directory.licenses_synced = bool(data.get("licenses_synced"))
+        since = data.get("since_sync")
+        for user_id, known in (since.items() if isinstance(since, dict) else ()):
+            acct = directory.accounts.get(user_id)
+            if acct is None or not isinstance(known, dict):
+                continue
+            if isinstance(known.get("enabled_at_sync"), bool):
+                acct.at_sync = known["enabled_at_sync"]
+            try:
+                when, said = known.get("checked") or (None, None)
+                if when and isinstance(said, bool):
+                    acct.checked = (parse_time(str(when)), said)
+            except (TypeError, ValueError):
+                pass  # (what cannot be read was not learned)
+        directory.learn(account_events.load(cls.events_path(path)))
         return directory
 
     def save(self, path: Path) -> None:
         """Written whole, then put in the place of the old file. A window or the live map may be reading the old one
         at that moment - Windows does not let a file that is open be replaced: tried again for a moment."""
+        # What was learned after the copy was read is kept beside the accounts, not in them: a RADAR before 1.0.14
+        # builds each account from exactly the fields it knows and would fail on any other (installing an older
+        # version must not break its scans). The audit watch's events are not kept here at all: they are its own.
+        beside = [f.name for f in fields(AccountInfo) if f.metadata.get("beside")]
+        rows = {k: {n: v for n, v in asdict(a).items() if n not in beside} for k, a in self.accounts.items()}
+        since = {k: {"enabled_at_sync": a.at_sync, "checked": [a.checked[0].isoformat(), a.checked[1]] if a.checked else None}
+                 for k, a in self.accounts.items() if a.at_sync is not None or a.checked}
         tmp = Path(path).with_suffix(".tmp")
         tmp.write_text(json.dumps({
             "synced_at": self.synced_at.isoformat() if self.synced_at else None,
             "exclusion_groups": self.exclusion_groups, "policies": self.policies,
             "breakglass_groups": self.breakglass_groups, "licenses_synced": True,
-            "accounts": {k: asdict(v) for k, v in self.accounts.items()},
+            "accounts": rows, "since_sync": since,
         }), encoding="utf-8")
         for attempt in range(8):
             try:

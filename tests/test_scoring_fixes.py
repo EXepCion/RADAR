@@ -37,11 +37,14 @@ def test_anonymous_ip_not_double_counted_with_vpn_network(history):
 
 
 def test_session_plausible_travel_is_low_and_judges_device_less_side(history):
-    # phone with device id in SG, 5 h later the same session without device id in HK: a trip, not theft
+    # phone with device id in SG, 5 h later the same session without device id in HK: a trip, not theft - the phone
+    # itself (with its device id) signs in from the same network in HK. (Without that, nothing tells the trip from a
+    # stolen cookie: test_attacker_discounts.)
     sg = make_signin(0, session_id="S", country="SG", city="Singapore", ip="192.0.2.138", lat=1.35, lon=103.8,
                      device_id="phone", device_name="iPhone 16 Pro")
     history.add([make_signin(-3000 - i, device_id="phone", country="SG", city="Singapore") for i in range(3)])
-    history.add([sg])
+    history.add([sg, make_signin(290, device_id="phone", device_name="iPhone 16 Pro", country="HK", city="Central",
+                                 ip="192.0.2.104", lat=22.28, lon=114.16, interactive=False)])
     hk = make_signin(300, session_id="S", country="HK", city="Central", ip="192.0.2.103", lat=22.28, lon=114.16)
     out = rules.session_theft(rc_for(history, [hk]))
     assert len(out) == 1
@@ -62,10 +65,16 @@ def test_session_simultaneous_use_far_apart_is_high(history):
 
 
 def test_session_same_phone_via_vpn_interleaved_is_low(history):
-    # a phone app with device id; a second later an app on the same phone without device id through a VPN elsewhere
+    # a phone app with device id; a second later an app on the same phone without device id through a VPN elsewhere -
+    # the phone's own apps (with its device id) go through that VPN as well: one device on two network paths.
+    # (Without that, the same platform is only a browser string a stolen cookie carries too: test_attacker_discounts.)
+    iphone = dict(device_id="iphone", device_name="iPhone 14", os="Ios 27.2.0")
+    history.add([make_signin(-3000 - i, country="AE", city="Dubai", ip="2001:8f8::1", lat=25.2, lon=55.3, asn=8966,
+                             **iphone) for i in range(3)])
     phone = make_signin(0, session_id="S", country="AE", city="Dubai", ip="2001:8f8::1", lat=25.2, lon=55.3,
-                        device_id="iphone", device_name="iPhone 14", os="Ios 27.2.0", asn=8966)
-    history.add([phone])
+                        asn=8966, **iphone)
+    history.add([phone, make_signin(-20, country="IT", city="Milano", ip="198.51.100.197", lat=45.46, lon=9.19,
+                                    asn=212238, interactive=False, **iphone)])
     vpn = make_signin(0.02, session_id="S", country="IT", city="Milano", ip="198.51.100.198", lat=45.46, lon=9.19,
                       os="Ios", asn=212238)
     out = rules.session_theft(rc_for(history, [vpn]))

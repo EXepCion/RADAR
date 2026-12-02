@@ -140,6 +140,31 @@ def test_quiet_network_names_the_people_and_lookups_are_cached(tmp_path):
     assert sum(1 for p, f in graph.calls if "servicePrincipalId" in f) == 1
 
 
+CREDENTIAL = ev(5, "Add service principal credentials", "ApplicationManagement",
+                [("KeyDescription", None, '"[KeyIdentifier=key-9]"')], corr="c-cred")
+ROLE_GIVEN = {"id": "Directory_role", "activityDateTime": "2026-11-10T10:03:00Z", "activityDisplayName": "Add member to role",
+              "category": "RoleManagement", "result": "success", "correlationId": "c-role",
+              "initiatedBy": {"user": {"id": "u-admin", "userPrincipalName": "admin@contoso.com"}},
+              "targetResources": [{"id": "u-new", "type": "User", "userPrincipalName": "new.admin@contoso.com",
+                                   "modifiedProperties": [{"displayName": "Role.DisplayName", "oldValue": None,
+                                                           "newValue": '"Helpdesk Administrator"'}]}]}
+
+
+def test_an_app_only_change_gets_its_origin_whatever_else_the_scan_brings(tmp_path):
+    """The app's change and a person's role assignment are two alerts: the app's still says where it signed in from,
+    and the scan says how many entries it checked."""
+    cfg = ConfigManager(tmp_path / "config.json")
+    pm = PluginManager(cfg, Store(":memory:"), graph_factory=lambda: OriginGraph([CREDENTIAL, ROLE_GIVEN]),
+                       user_dir=tmp_path / "none", stop_event=threading.Event())
+    pm.discover()
+    out = {f.rule_id: f for f in pm.run("directory_audit") if not f.signal}
+    assert set(out) >= {"app_credentials", "role_assignment"}
+    assert out["app_credentials"].fields["App signed in from"].startswith("203.0.113.166")
+    assert any(r.startswith("App-only change") for _, r in out["app_credentials"].factors)
+    assert "App signed in from" not in out["role_assignment"].fields            # (a person made that one)
+    assert pm.runtimes["directory_audit"].status_text.startswith("2 audit event(s) checked")
+
+
 def test_lookup_failures_leave_the_alert_unchanged(tmp_path):
     class Broken(OriginGraph):
         def get(self, path, params=None):

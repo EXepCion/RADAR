@@ -70,8 +70,24 @@ class Response:
             return True
         return any(word in title.lower() for word in self.rules_if.get(rule_id, ()))
 
+    @property
+    def effect(self) -> str:
+        """What it does, in words (the end of ``text``: "the old password no longer works")."""
+        return self.text.partition(" - ")[2]
+
 
 RESPONSE_PREFIX = "Response: "
+# A hidden field (see linkify.HIDDEN_PREFIX) of an alert about several accounts: the accounts a response must cover
+# for it - comma-separated, lower case (a slow spray names every account it tried; what matters is the few that got
+# past the password). An alert without it is answered by what was done about all of its accounts.
+SECURE_FIELD = "_Accounts to secure"
+
+
+def accounts_to_secure(fields: dict) -> set[str] | None:
+    """The accounts a response must cover for the alert (SECURE_FIELD); None when the alert does not say."""
+    if SECURE_FIELD not in fields:
+        return None
+    return {a.strip().lower() for a in str(fields[SECURE_FIELD] or "").split(",") if a.strip()}
 # Alerts where a sign-in, session or token may be in the wrong hands: revoking the sessions ends that. It does
 # nothing about password guessing from outside or a password that is known - those are not in the list.
 _SESSION_RULES = frozenset({"unfamiliar_signin", "new_shared_ip", "session_theft", "aitm_replay", "hostile_reuse", "signin_wave", "risky_signin", "new_country", "new_country_background",
@@ -86,18 +102,23 @@ _ACCOUNT_RULES = _SESSION_RULES | {"attack_tooling", "password_spray", "distribu
 _PASSWORD_RULES = frozenset({"unfamiliar_signin", "new_shared_ip", "password_not_completed", "mfa_fatigue", "mfa_report", "hostile_reuse", "signin_wave",
                              "risky_signin", "new_country", "new_country_background",
                              "impossible_travel", "mfa_exempt_watch", "pinned_accounts", "legacy_auth"})
+# A slow spray is about the campaign's many accounts; what was done about one of them answers it only where somebody got
+# past the password (its accounts to secure, SECURE_FIELD) - a campaign that got nowhere goes on against the others
+_SPRAY_GOT_IN = ("got past the password", "a sign-in to check")
 RESPONSES = [
     # Password guessing from outside is only answered by a reset when the guessing got somewhere.
     Response("password_reset", -15, 30,
              "password reset {when} by {by} - the old password no longer works", "Password reset",
              rules=_PASSWORD_RULES,
-             rules_if={"distributed_attack": ("got past the password", "break-in"), "brute_force": ("successful sign-in",)}),
+             rules_if={"distributed_attack": ("got past the password", "break-in"), "brute_force": ("successful sign-in",),
+                       "slow_spray": _SPRAY_GOT_IN}),
     Response("sessions_revoked", -15, 30,
              "sessions revoked {when} by {by} - sign-ins and tokens from before that no longer work", "Sessions revoked",
              rules=_SESSION_RULES),
     Response("account_disabled", -20, 30,
              "account disabled {when} by {by} - it cannot sign in any more", "Account disabled",
-             rules=_ACCOUNT_RULES, undone_by="account_enabled"),  # ... unless it was enabled again afterwards
+             rules=_ACCOUNT_RULES, undone_by="account_enabled",  # ... unless it was enabled again afterwards
+             rules_if={"slow_spray": _SPRAY_GOT_IN}),
     # A device that was registered and has been removed again: its long-lived tokens are gone with it.
     Response("device_removed", -15, 30,
              "device removed {when} by {by} - the sign-in tokens it held are gone with it", "Device removed",
@@ -105,7 +126,10 @@ RESPONSES = [
 ]
 RESPONSE_SIGNALS = {r.signal: r for r in RESPONSES}
 RESPONSE_RELATED = set(RESPONSE_SIGNALS) | {r.undone_by for r in RESPONSES if r.undone_by}  # signals that change the picture
-RESPONSE_SLACK_MINUTES = 10  # the audit log and the sign-in log do not agree to the minute
+# The audit log and the sign-in log do not agree to the minute: a sign-in of the alert this little after a response
+# does not count as one that came after it (it did not "fail to end it"). It does not stretch the other way: a
+# response counts only from the moment the alert began - what was done before is no answer to it, often its cause.
+RESPONSE_SLACK_MINUTES = 10
 # Successful sign-ins of the alert AFTER a response: it did not end this. The response then counts for nothing and
 # the risk goes up - the sessions were cut off and whoever is behind it is in again.
 CONTINUED_MARK = "continued after the response"

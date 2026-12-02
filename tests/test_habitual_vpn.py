@@ -75,7 +75,11 @@ def test_regular_vpn_user_across_different_vpn_networks(history):
     out = run(history, flagged(ip="198.51.100.122", asn=25369))
     texts = " ".join(r for _, r in out[0].factors)
     assert "regularly signs in through VPNs (4 earlier days" in texts
-    assert LABEL_HABITUAL_VPN in out[0].title and out[0].severity <= Severity.LOW
+    # an exit block the account never used: any VPN looks like that, so the habit counts for little (was Low 30, "the
+    # user's habitual VPN"); with no device identity although the account has registered devices it is Medium 45 -
+    # the exit it used before keeps the full discount (test_unanchored_discounts)
+    assert "nothing ties this address to the account" in texts
+    assert LABEL_VPN in out[0].title and out[0].severity == Severity.MEDIUM and out[0].score == 45
 
 
 def test_baseline_extension_fetches_gap_once(tmp_path):
