@@ -1,4 +1,8 @@
-"""Outlook-style "Reminders" window listing all active security alerts."""
+"""Outlook-style "Reminders" window listing all active security alerts.
+
+One row is one decision (see radar.ui.story): an alert stands for its earlier steps and its earlier alerts of the same
+rule that are still open, with up to two lines under its title - what it follows on from, and how often the same came
+before. Dismiss, Snooze and the details' buttons act on everything a row stands for."""
 from __future__ import annotations
 
 import logging
@@ -11,9 +15,9 @@ from typing import TYPE_CHECKING, Any
 from PIL import ImageTk
 
 from .. import timefmt
-from ..alerts import Alert
+from ..alerts import ACTIVE, Alert
 from ..plugin_api import Severity
-from . import icons, theme
+from . import icons, story, theme
 from .details import DetailsWindow
 from .cardtable import CardTable
 from .parts import Hint
@@ -35,6 +39,7 @@ NEW_ROW_BG = theme.LIGHT["new_row"]  # unseen reminders: bold on light blue (lik
 ATTENTION_BG = theme.LIGHT["attention"]  # header blink colour while waiting for the user (light palette)
 FOCUS_GRACE_SECONDS = 1.5  # focus gained right after showing is not a user interaction
 ELLIPSIS = "…"
+ROW_HEIGHTS = (36, 54, 74)  # px (before scaling) of a row with no, one, two lines under its title
 
 
 def fit_lines(text: str, font: tkfont.Font, width: int, max_lines: int) -> str:
@@ -79,10 +84,9 @@ class ReminderWindow:
         self._images: dict[str, ImageTk.PhotoImage] = {}
         self._alerts: dict[str, Alert] = {}
         self._details: dict[int, DetailsWindow] = {}
-        self._members: dict[str, list[Alert]] = {}   # row -> the open alerts it stands for (several: an incident)
-        self._groups: dict[str, Any] = {}            # row -> its incident (rows that are one)
-        self._row_of: dict[int, str] = {}            # alert -> its row
+        self._members: dict[str, list[Alert]] = {}   # row -> the open alerts it stands for (its own first)
         self._when: dict[str, Any] = {}              # row -> the time it shows
+        self._notes: dict[str, str] = {}             # row -> the lines under its title
         self._placed = False
         self._tick_job: str | None = None
         self._attention = False
@@ -180,6 +184,7 @@ class ReminderWindow:
         self.tree.column("severity", width=px(120), stretch=False)
         self.tree.column("occurred", width=px(140), stretch=False)
         self.tree.image_of("subject", self._dots.get)
+        self.tree.note_of("subject", lambda iid: self._notes.get(iid, ""), span=True)
         self.tree.pack(fill="both", expand=True)
         self._f_bold = theme.FONT_TABLE_BOLD
         self.tree.tag_configure("new", font=self._f_bold, background=theme.color("new_row"))
@@ -192,38 +197,25 @@ class ReminderWindow:
 
     # -------------------------------------------------------------- state
     def _selected(self) -> list[Alert]:
-        """The open alerts of the selected rows (a row that is an incident stands for all of its open alerts)."""
-        return [a for i in self.tree.selection() for a in self._members.get(i, ())]
+        """The open alerts of the selected rows (a row stands for its alert and what that alert stands for)."""
+        found: dict[int, Alert] = {}
+        for i in self.tree.selection():
+            for a in self._members.get(i, ()):
+                found.setdefault(a.id, a)
+        return list(found.values())
 
     def _selected_rows(self) -> list[str]:
         return [i for i in self.tree.selection() if i in self._members]
 
     def _update_header(self) -> None:
         rows = self._selected_rows()
-        sel = self._selected()
         alert = self._alerts.get(rows[0]) if rows else None
         if alert is None:
             self.h_icon.configure(image=self._img("badge", icons.badge(Severity.INFO, px(36))))
             self._set_header_text("No reminders", "", "")
             return
-        inc = self._groups.get(rows[0])
         # The header says what the selected row does not: the whole title, the exact time, what happened. How bad
-        # it is, how many alerts and how far it got stand in the row (and in the icon's colour) - not here again.
-        if inc is not None:
-            from .incidents import short_title
-
-            members = self._members[rows[0]]
-            sev = max(a.severity for a in members)
-            self.h_icon.configure(image=self._img(f"badge-{sev.name}", icons.badge(sev, px(36))))
-            when = f"{timefmt.stamp(inc.first)} \u2013 {timefmt.stamp(inc.last)}"
-            strongest = inc.strongest
-            reasons = ([str(text) for points, text in sorted(strongest.factors, key=lambda f: -int(f[0])) if int(points) > 0][:2]
-                       if strongest is not None else [])
-            summary = (f"{len(rows)} rows selected. " if len(rows) > 1 else "") + (
-                f"Strongest finding: {strongest.title}" + (": " + "; ".join(reasons) if reasons else "")
-                if strongest is not None else "")
-            self._set_header_text(short_title(inc), when, summary)
-            return
+        # it is and what it follows on from stand in the row (and in the icon's colour) - not here again.
         sev = alert.severity
         self.h_icon.configure(image=self._img(f"badge-{sev.name}", icons.badge(sev, px(36))))
         when = theme.local_time(alert.occurred_at or alert.first_seen, "%a %d.%m. %H:%M")
@@ -251,59 +243,35 @@ class ReminderWindow:
             self._text_width = width
             self._set_header_text(*self._header_text)
 
-    def _rows(self, alerts: list[Alert]) -> list[tuple[str, list[Alert], Any]]:
-        """What the list shows: (row, the open alerts it stands for, its incident or None). Alerts that belong to
-        one incident are one row - one thing to look at and to decide; every other alert is a row of its own.
-        Most urgent first: by severity, then by risk score, then the latest."""
-        from datetime import datetime, timedelta, timezone
-
-        from .. import incidents
-
-        rows: list[tuple[str, list[Alert], Any]] = []
-        inside: set[int] = set()
+    def _rows(self, alerts: list[Alert]) -> list[story.Row]:
+        """What the list shows: one row per decision, most urgent first (see radar.ui.story.rows)."""
         try:
-            now = datetime.now(timezone.utc)
-            found = incidents.group(self.app.alerts.since(now - timedelta(days=incidents.LOOKBACK_DAYS + 1)), now)
-        except Exception:  # noqa: BLE001 - the reminders must come up whatever happens to the grouping
-            log.exception("The reminders could not be grouped into incidents")
-            found = []
-        active = {a.id: a for a in alerts}
-        for inc in found:
-            members = [active[a.id] for a in inc.alerts if a.id in active and a.id not in inside]
-            if members:
-                inside.update(a.id for a in members)
-                rows.append((f"incident:{inc.id}", members, inc))
-        rows += [(str(a.id), [a], None) for a in alerts if a.id not in inside]
-        rows.sort(key=lambda r: (-max(int(a.severity) for a in r[1]), -max(a.score for a in r[1]),
-                                 -max(a.when.timestamp() for a in r[1])))
-        return rows
+            return story.rows(self.app.alerts, alerts)
+        except Exception:  # noqa: BLE001 - the reminders must come up whatever happens to reading the stories
+            log.exception("What the reminders stand for could not be worked out")
+            return sorted((story.Row(a, [a]) for a in alerts),
+                          key=lambda r: (-int(r.severity), -r.score, -r.when.timestamp()))
 
     def refresh(self) -> None:
-        from .incidents import who
-
         alerts = self.app.alerts.active()
         previous = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
-        self._alerts, self._members, self._groups, self._row_of, self._when = {}, {}, {}, {}, {}
+        self._alerts, self._members, self._when, self._notes = {}, {}, {}, {}
         self._dots.clear()
-        for iid, members, inc in self._rows(alerts):
-            sev, score = max(a.severity for a in members), max(a.score for a in members)
-            lead = max(members, key=lambda a: (int(a.severity), a.score))
-            self._alerts[iid] = lead  # (the alert a row is shown by; for an incident its strongest open one)
-            self._members[iid] = members
-            self._when[iid] = max(a.occurred_at or a.first_seen for a in members)
-            for a in members:
-                self._row_of[a.id] = iid
-            if inc is not None:
-                self._groups[iid] = inc
-                title = "  \u00b7  ".join(p for p in (
-                    f"Incident: {who(inc)}", f"{len(members)} alert{'s' if len(members) != 1 else ''}", inc.stage_name) if p)
-            else:
-                title = lead.title
+        rows = self._rows(alerts)
+        self.tree.set_row_height(ROW_HEIGHTS[min(2, max((len(r.notes) for r in rows), default=0))])
+        for row in rows:
+            iid = str(row.lead.id)
+            sev, score = row.severity, row.score
+            self._alerts[iid] = row.lead  # (the alert a row is shown by: the latest step)
+            self._members[iid] = row.members
+            self._when[iid] = row.when
+            self._notes[iid] = "\n".join(row.notes)
             self._dots[iid] = self._img(f"dot-{sev.name}", icons.severity_dot(sev, px(16)))
             self.tree.insert("", "end", iid=iid,
-                             values=(title, f"{sev.label} · {score}" if score else sev.label, theme.humanize(self._when[iid])),
-                             tags=() if all(a.seen for a in members) else ("new",))
+                             values=(row.lead.title, f"{sev.label} · {score}" if score else sev.label,
+                                     theme.humanize(self._when[iid])),
+                             tags=("new",) if row.unseen else ())
         first = self.tree.get_children()
         keep = [i for i in previous if i in self._alerts] or (list(first[:1]) if first else [])
         if keep:
@@ -316,7 +284,7 @@ class ReminderWindow:
             self.hide()
 
     def _update_title(self) -> None:
-        n = len(self._members)  # things to handle: an incident counts once
+        n = len(self._members)  # decisions to take: a row counts once, whatever it stands for
         unseen = sum(1 for members in self._members.values() if not all(a.seen for a in members))
         self.top.title(f"{n} Reminder{'s' if n != 1 else ''}" + (f" ({unseen} new)" if unseen else ""))
 
@@ -324,14 +292,15 @@ class ReminderWindow:
         self.mark_seen(self._selected())
 
     def mark_seen(self, alerts: list[Alert]) -> None:
-        unseen = [a for a in alerts if not a.seen]
+        unseen = {a.id for a in alerts if not a.seen}
         if not unseen:
             return
-        self.app.alerts.mark_seen(a.id for a in unseen)
-        for a in unseen:
-            a.seen = True
-            row = self._row_of.get(a.id, "")
-            if self.tree.exists(row) and all(m.seen for m in self._members.get(row, ())):
+        self.app.alerts.mark_seen(sorted(unseen))
+        for row, members in self._members.items():   # (an earlier step can stand in two rows)
+            for m in members:
+                if m.id in unseen:
+                    m.seen = True
+            if self.tree.exists(row) and all(m.seen for m in members):
                 self.tree.item(row, tags=())
         self._update_title()
         self.app.on_alerts_changed()
@@ -474,12 +443,16 @@ class ReminderWindow:
         self.stop_attention()
         sel = self._selected()
         if sel:
-            self.app.dismiss_alerts([a.id for a in sel], self.top)
+            self.app.dismiss_alerts(sel, self.top)  # (as shown: one a scan made worse meanwhile stays and pops up)
             self._after_change()
 
     def dismiss_all(self) -> None:
+        """Dismisses what the list shows, as it shows it - not an alert a scan stores or makes worse at this moment
+        (it pops up)."""
         self.stop_attention()
-        self.app.alerts.dismiss_all()
+        shown = {a.id: a for members in self._members.values() for a in members if a.status == ACTIVE}
+        if shown:
+            self.app.alerts.dismiss_shown(shown.values())
         self._after_change()
 
     def snooze_selected(self) -> None:
@@ -491,15 +464,20 @@ class ReminderWindow:
             self._after_change()
 
     def open_selected(self) -> None:
-        """The details of the selected rows: an alert's details, an incident's own window."""
+        """The details of the selected rows' alerts."""
         self.stop_attention()
         rows = self._selected_rows()[:5]
         self.mark_seen([a for row in rows for a in self._members[row]])
-        opener = getattr(self.app, "open_incident", None)
         for row in rows:
-            inc = self._groups.get(row)
-            if inc is None or opener is None or not opener(inc.id):
-                self.open_details(self._alerts[row])
+            self.open_details(self._alerts[row])
+
+    def _with_what_it_stands_for(self, alert: Alert) -> list[int]:
+        """The alert and the open alerts a decision on it also decides (as the store has them now)."""
+        try:
+            return [alert.id] + [a.id for a in story.covered(self.app.alerts, alert)]
+        except Exception:  # noqa: BLE001 - the decision on the alert itself is taken whatever happens
+            log.exception("What an alert stands for could not be worked out")
+            return [alert.id]
 
     def open_details(self, alert: Alert) -> None:
         win = self._details.get(alert.id)
@@ -508,8 +486,10 @@ class ReminderWindow:
             return
         self._details[alert.id] = DetailsWindow(
             self.root, self.app, alert,
-            on_dismiss=lambda a: (self.app.dismiss_alerts([a.id], self.top), self._after_change()),
-            on_snooze=lambda a: (self.app.alerts.snooze([a.id], self._snooze_minutes()), self._after_change()),
+            on_dismiss=lambda a: (self.app.dismiss_alerts([a, *self._with_what_it_stands_for(a)[1:]], self.top),
+                                  self._after_change()),
+            on_snooze=lambda a: (self.app.alerts.snooze(self._with_what_it_stands_for(a), self._snooze_minutes()),
+                                 self._after_change()),
             snooze_label=self.snooze_var.get())
 
     def refresh_details(self) -> int:

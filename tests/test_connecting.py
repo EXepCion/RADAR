@@ -1,18 +1,32 @@
 """Connecting the dots: an alert names everybody it is about (the account something was done to, the application
-that did it), an odd sign-in followed by a grab for power is a chain, applications have chains of their own, and
-what an administrator did from a known attacker address says so."""
+that did it), what an application's sign-ins stand for, and what an administrator did from a known attacker address
+says so. (What follows on from what - an odd sign-in then a grab for power, a secret added then used from abroad, a
+suspected admin acting on another account: test_ties*.)"""
 from datetime import datetime, timedelta, timezone
 
-from radar import chains, correlation, incidents, paths
+from radar import chains, correlation, paths
 from radar.alerts import AlertCenter
 from radar.plugin_api import Finding, Severity
 from radar.plugins.signin_threats.history import SignInHistory
 from radar.plugins.signin_threats.indicators import Indicator
 from radar.store import Store
-from test_chains import NOW, USER, chain_for, spread_for, step, store, with_fields
 from test_detection_gaps import audit_run, entry
 
+NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
+USER = "anna@contoso.com"
 ADMIN, APP = "admin1@contoso.com", "app:backup tool"
+
+
+def step(key, rule, score, days_ago, user=USER):
+    sev = Severity.HIGH if score >= 70 else Severity.MEDIUM if score >= 45 else Severity.LOW if score >= 25 else Severity.INFO
+    return Finding(key=key, rule_id=rule, severity=sev, score=score, title=f"{rule} {user}",
+                   occurred_at=NOW - timedelta(days=days_ago), fields={"User": user})
+
+
+def store(*findings):
+    ac = AlertCenter(Store(":memory:"))
+    ac.ingest("signin_threats", list(findings))
+    return ac
 
 
 def role(i, target, who=ADMIN, app=False, name="Global Administrator", target_type="User", day="2026-11-09"):
@@ -73,58 +87,11 @@ def test_a_new_address_shared_by_accounts_names_them(history):
     assert f.subjects == ["user0@contoso.com", "user1@contoso.com", "user2@contoso.com"]
 
 
-def test_the_account_a_role_was_given_to_has_the_escalation_in_its_chain(tmp_path):
-    out, _graph = audit_run(tmp_path, [role(1, USER, day="2026-11-09")])
-    given = one(out, "role_assignment")
-    ac = store(step("pwok", "password_not_completed", 50, 3), step("abroad", "new_country", 50, 2))
-    ac.ingest("directory_audit", [given])
-    f, = chain_for(ac)
-    assert f.subjects == [USER] and f.fields["Chain"] == "Password known -> Suspicious access -> Escalation"
-    # and it is one incident with what was known about that account - although the role change only NAMES the account
-    # it was done to (see test_admin_work: five receivers do not become one incident)
-    about, named = incidents.links(next(a for a in ac.since(NOW - timedelta(days=30)) if a.rule_id == "role_assignment"))
-    assert ("account", USER) in named and ("account", ADMIN) in named and about == []
-    together = [i for i in incidents.group(ac.since(NOW - timedelta(days=30)), NOW) if USER in i.accounts]
-    assert len(together) == 1 and "role_assignment" in {a.rule_id for a in together[0].alerts}
-
-
-def test_a_suspected_admin_giving_another_account_a_role_is_an_attack_across_accounts(tmp_path):
-    out, _graph = audit_run(tmp_path, [role(1, "bea@contoso.com", who=USER, day="2026-11-08")])
-    ac = store(step("pwok", "password_not_completed", 50, 4), step("abroad", "new_country", 60, 3),
-               step("later", "new_country", 50, 1, user="bea@contoso.com"))
-    ac.ingest("directory_audit", [one(out, "role_assignment")])
-    f, = spread_for(ac)
-    assert f.subjects == [USER, "bea@contoso.com"]
-
-
-# ------------------------------------------------------------------ an odd sign-in, then a grab for power
-def test_an_odd_sign_in_followed_by_escalation_is_a_chain():
-    ac = store(step("odd", "unfamiliar_signin", 45, 2), step("ca", "conditional_access", 70, 1))
-    f, = chain_for(ac)
-    assert f.fields["Chain"] == "Suspicious access -> Escalation"
-    assert f.score == 70 and f.severity == Severity.HIGH                  # (two steps: as high as its strongest one)
-    medium, = chain_for(store(step("odd", "new_country", 50, 2), step("del", "mass_deletion", 50, 1)))
-    assert medium.score == 60 and medium.severity == Severity.MEDIUM
-    # a sign-in that was only Low, or a harmless change, makes nothing of it - and travel + passkey stays quiet
-    assert chain_for(store(step("odd", "new_country", 30, 2), step("ca", "conditional_access", 70, 1))) == []
-    assert chain_for(store(step("odd", "new_country", 50, 2), step("ca", "tenant_changes", 30, 1))) == []
-    assert chain_for(store(step("odd", "new_country", 50, 2), step("mfa", "mfa_change", 50, 1))) == []
-    assert chain_for(store(step("ca", "conditional_access", 70, 2), step("odd", "new_country", 50, 1))) == []   # wrong order
-
-
 def test_cross_tenant_changes_have_their_place_in_a_chain():
     assert chains.stage_of("cross_tenant_access") == 5
 
 
 # ------------------------------------------------------------------ applications
-def app_finding(key, rule, score, days_ago, factors=(), title="", who=""):
-    sev = Severity.HIGH if score >= 70 else Severity.MEDIUM if score >= 45 else Severity.LOW if score >= 25 else Severity.INFO
-    fields = {"App": "Backup Tool", **({"Initiated by": who} if who else {})}
-    return Finding(key=key, rule_id=rule, severity=sev, score=score, title=title or f"{rule} Backup Tool",
-                   occurred_at=NOW - timedelta(days=days_ago), fields=fields, factors=list(factors),
-                   subjects=([who] if who else []) + [APP])
-
-
 ABROAD = [(55, "Signed in from a country it never used (BR); usual: CA")]
 FIRST_USE = [(30, "Credential 12345678... used for the first time")]
 TRIED = [(55, "80 failed sign-ins with the app's credential this week: invalid client secret (80) - from 3 IP(s) "
@@ -136,33 +103,6 @@ def test_what_an_application_sign_in_finding_is_in_a_chain():
     assert chains.stage_of("app_signins", TRIED) == 1           # somebody trying its secrets
     assert chains.stage_of("app_signins", FIRST_USE) is None    # a rotation looks like this
     assert chains.stage_of("app_signins", [(30, "80 failed sign-ins with the app's credential this week: expired")]) is None
-
-
-def test_a_secret_added_and_the_application_signing_in_from_abroad_is_a_chain():
-    ac = store(app_finding("cred", "app_credentials", 50, 2, who=ADMIN),
-               app_finding("cc", "app_signins", 55, 1, ABROAD))
-    found = [f for f in chain_for(ac) if f.subjects == [APP]]
-    f, = found
-    assert f.title.startswith("Possible attack chain: the application backup tool (Persistence -> Escalation)")
-    assert f.score == 65 and f.fields["Application"] == "backup tool" and "Account" not in f.fields
-    assert "credential" in f.recommendation.lower()
-    assert not [x for x in chain_for(ac) if x.subjects == [ADMIN]]            # the admin alone has no chain
-    # a new secret that is then simply used is a rotation, not a chain
-    ac = store(app_finding("cred", "app_credentials", 50, 2, who=ADMIN), app_finding("key", "app_signins", 30, 1, FIRST_USE))
-    assert chain_for(ac) == []
-
-
-def test_an_admin_under_suspicion_who_plants_a_secret_is_one_story_with_the_application():
-    ac = store(step("abroad", "new_country", 55, 3, user=ADMIN),
-               app_finding("cred", "app_credentials", 50, 2, who=ADMIN),
-               app_finding("cc", "app_signins", 55, 1, ABROAD))
-    f, = spread_for(ac)
-    assert f.subjects == [ADMIN, APP] and f.fields["Chain"] == "Suspicious access -> Persistence -> Escalation"
-    assert f.title.startswith("Attack across 2 accounts / applications: admin1@contoso.com, the application backup tool")
-    assert f.severity == Severity.HIGH
-    # an admin nobody suspects adding a secret ties nothing together
-    calm = store(app_finding("cred", "app_credentials", 50, 2, who=ADMIN), app_finding("cc", "app_signins", 55, 1, ABROAD))
-    assert spread_for(calm) == []
 
 
 # ------------------------------------------------------------------ done from a known attacker address
@@ -188,15 +128,9 @@ def test_a_change_made_from_a_known_attacker_address_says_so(tmp_path):
     assert hit.score == calm.score + 30 and hit.severity == Severity.HIGH
     assert any(p == 30 and "known attacker address" in r.lower() for p, r in hit.factors)
     assert chains.ATTACKER_ADDRESS_FIELD not in calm.fields
-    # the field is what ties the admin's change to the account the address was first seen on
-    theft = Finding(key="theft", rule_id="session_theft", severity=Severity.HIGH, score=70, title="Session theft",
-                    occurred_at=when - timedelta(hours=3), subjects=["carl@contoso.com"],
-                    fields={"User": "carl@contoso.com", chains.ATTACKER_ADDRESS_FIELD: "203.0.113.9 - a stolen session"})
-    ac = AlertCenter(Store(":memory:"))
-    ac.ingest("signin_threats", [theft])
-    ac.ingest("directory_audit", [hit])
-    groups = incidents.group(ac.since(when - timedelta(days=30)), when + timedelta(days=1))
-    assert any({"carl@contoso.com", ADMIN} <= set(i.accounts) for i in groups)
+    # the address is what ties the admin's change to the account it was first seen on (radar.ties: "attacker")
+    assert [(k.kind, k.value, k.own) for k in hit.keys if k.kind == "attacker"] == [("attacker", "203.0.113.9", False)]
+    assert not [k for k in calm.keys if k.kind == "attacker"]
 
 
 def test_without_a_sign_in_history_nothing_is_looked_up(tmp_path):

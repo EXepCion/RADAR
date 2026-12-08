@@ -8,13 +8,15 @@ other accounts that were tried or signed in from it.
 
 Only sign-ins that are foreign to their account mark an address (no office network; no device, network or address
 the account used before), and never an address several people regularly sign in from (a hotel, a mobile carrier's
-gateway). An indicator does not count against the sign-ins it was derived from.
+gateway). An indicator counts against a sign-in when what proved it happened before that sign-in - whatever scan judged
+which - and so never against the sign-ins it was derived from: its time is when the finding was proved (its latest
+sign-in), the first time it was proved stays.
 """
 from __future__ import annotations
 
 from ... import timefmt
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
@@ -48,7 +50,7 @@ class Indicator:
     points: int
     user_id: str       # the account the finding was about
     upn: str
-    when: datetime     # the latest sign-in it was derived from
+    when: datetime     # when it was first proved: it counts against what came after (RuleContext.hostile)
     expires: datetime
 
     def to_json(self) -> str:
@@ -64,7 +66,7 @@ class Indicator:
 
     def describe(self) -> str:
         if self.kind == NETWORK:
-            return f"{self.reason} (last {timefmt.stamp(self.when)})"
+            return f"{self.reason} (since {timefmt.stamp(self.when)})"
         return f"{self.reason} ({self.upn or 'an account'}, {timefmt.stamp(self.when)})"
 
 
@@ -100,11 +102,14 @@ def derive(rc: Any, findings: Iterable[Any]) -> list[Indicator]:
         if not _qualifies(f):
             continue
         points, reason, rows = SOURCES[f.rule_id]
+        evidence, marks = [], []
         for row in f.evidence or []:
             # (one id can stand for a sign-in by hand and a background record: the row says which one it shows)
             kind = {"interactiveUser": True, "nonInteractiveUser": False}.get(str(row.get("_event") or ""))
             sid = row.get("Sign-in ID") or ""
             s = (rc.history.get(sid, kind) or rc.history.get(sid)) if sid else None
+            if s is not None:
+                evidence.append(s)
             if s is None or not s.ip or rc.trusted(s) or s.ip in rc.ignore_ips or s.upn in rc.ignore_users:
                 continue
             if rows == "access" and not (s.success or rules.password_proven(s)
@@ -116,12 +121,24 @@ def derive(rc: Any, findings: Iterable[Any]) -> list[Indicator]:
                 shared[s.ip] = rc.history.ip_regular_users(s.ip, s.created - timedelta(days=3)) >= SHARED_USERS
             if shared[s.ip]:
                 continue
-            key = (s.ip, f.rule_id, s.user_id)
-            old = found.get(key)
-            if old is None or s.created > old.when:
-                found[key] = Indicator("ip", s.ip, f.rule_id, reason, points, s.user_id, s.upn or s.who, s.created,
-                                       s.created + timedelta(days=days))
-    return list(found.values())
+            marks.append(s)
+        # proved when the finding was: with its latest sign-in - it counts against none of its own (RuleContext.hostile)
+        proved = max((s.created for s in evidence), default=None)
+        for s in marks:
+            new = Indicator("ip", s.ip, f.rule_id, reason, points, s.user_id, s.upn or s.who, proved,
+                            proved + timedelta(days=days))
+            found[(s.ip, f.rule_id, s.user_id)] = _first_proof(found.get((s.ip, f.rule_id, s.user_id)), new)
+    # (proved again: the first proof stays - what came after it is an attacker's whichever finding judged it -, and it
+    # is kept the longer)
+    known = {(i.value, i.source, i.user_id): i for marks_ in rc.hostile_index().values() for i in marks_}
+    return [_first_proof(known.get(key), i) for key, i in found.items()]
+
+
+def _first_proof(old: Indicator | None, new: Indicator) -> Indicator:
+    """One mark proved twice: from the first proof on, until the later one expires."""
+    if old is None:
+        return new
+    return replace(new, when=min(old.when, new.when), expires=max(old.expires, new.expires))
 
 
 def derive_networks(rc: Any) -> list[Indicator]:
@@ -141,14 +158,22 @@ def derive_networks(rc: Any) -> list[Indicator]:
         if s.asn and s.user_id and not rc.trusted(s):
             by_network.setdefault(s.asn, []).append(s)
     out = []
+    known = {i.value: i for i in rc.history.indicators(rc.now) if i.kind == NETWORK}
     for asn, rows in by_network.items():
         accounts = {s.user_id for s in rows}
         if len(accounts) < minimum or rc.history.asn_user_count(asn, rc.now):
             continue
-        last = max(rows, key=lambda s: s.created)
-        out.append(Indicator(NETWORK, str(asn), NETWORK_SOURCE,
-                             f"passwords of {len(accounts)} accounts were guessed at from it, nobody signs in from it",
-                             MEDIUM, "", "", last.created, last.created + timedelta(days=days)))
+        rows.sort(key=lambda s: s.created)
+        tried: set[str] = set()
+        for s in rows:  # proved with the failed password of the minimum-th account: it counts from there
+            tried.add(s.user_id)
+            if len(tried) >= minimum:
+                proved = s.created
+                break
+        out.append(_first_proof(known.get(str(asn)), Indicator(
+            NETWORK, str(asn), NETWORK_SOURCE,
+            f"passwords of {len(accounts)} accounts were guessed at from it, nobody signs in from it", MEDIUM, "", "",
+            proved, rows[-1].created + timedelta(days=days))))
     return out
 
 
@@ -158,7 +183,8 @@ def apply(rc: Any, findings: list, reuse: bool = True) -> list[Indicator]:
     from . import rules
 
     marked = derive(rc, findings)
-    rc.history.add_indicators(marked + derive_networks(rc))
+    rc.history.add_indicators(marked)  # (first: when the time runs out after it, what the findings prove is kept)
+    rc.history.add_indicators(derive_networks(rc))
     rc.history.purge_indicators(rc.now)
     rc._hostile = rc._hostile_nets = None
     if reuse and settings(rc)[0]:
@@ -167,8 +193,17 @@ def apply(rc: Any, findings: list, reuse: bool = True) -> list[Indicator]:
     return marked
 
 
+def counted(rc: Any) -> list:
+    """What counts against each sign-in the scan judges (RuleContext.hostile, hostile_network): when apply changes it,
+    the checks judge them again - what the scan proved counts against its later sign-ins, as against a later scan's."""
+    def mark(i: Indicator | None) -> tuple | None:
+        return None if i is None else (i.kind, i.value, i.source, i.user_id, i.when)
+
+    return [(mark(rc.hostile(s)), mark(rc.hostile_network(s))) for s in rc.new]
+
+
 def annotate(rc: Any, findings: Iterable[Any]) -> None:
-    """Name the known attacker addresses among a finding's evidence (also what groups alerts into one incident)."""
+    """Name the known attacker addresses among a finding's evidence."""
     index = rc.hostile_index()
     if not index:
         return

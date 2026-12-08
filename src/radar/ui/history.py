@@ -15,7 +15,6 @@ from ..alerts import ACTIVE, DISMISSED, MUTED, SNOOZED, Alert
 from ..plugin_api import Severity
 from . import icons, theme
 from .cardtable import CardTable
-from .incidents import state_role
 from .richtext import StatusLine, stable_label
 from .tables import make_sortable
 from .theme import px
@@ -38,6 +37,11 @@ LIMIT = 5000
 
 def _t(when: Any) -> str:
     return timefmt.sortable(when) if when else ""
+
+
+def state_role(value: str, _tags: tuple = ()) -> str:
+    """The colour of a state: what still needs a look stands out, what is over steps back."""
+    return "error" if value.startswith("open") else "warn" if value.startswith("snoozed") else "muted"
 
 
 def matches(alert: Alert, states: set[str] | None, level: Severity, words: list[str]) -> bool:

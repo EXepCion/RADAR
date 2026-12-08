@@ -10,7 +10,7 @@ import pytest
 
 from conftest import T0
 from radar import correlation, quiet
-from radar.alerts import ENDED_NOTES, KEPT_FIELDS, REOPENED_FIELD, AlertCenter
+from radar.alerts import ENDED_NOTES, KEPT_FIELDS, REOPENED_FIELD, TOLD_FIELD, AlertCenter
 from radar.chains import ATTACKER_ADDRESS_FIELD
 from radar.plugin_api import Finding, Severity
 from radar.plugins.signin_threats.rules import OWN_RETRY_FIELD
@@ -135,12 +135,12 @@ def test_why_an_alert_left_the_reminders_is_kept_after_the_new_fields_while_it_s
 
 def test_the_kept_set_names_every_field_the_store_writes():
     assert set(KEPT_FIELDS) == {"Response", "Correlated with", "Related signals", "Related alerts", quiet.NOTE_FIELD,
-                                REOPENED_FIELD, "Merged into", "Reassessed", "Closed", ATTACKER_ADDRESS_FIELD}
+                                REOPENED_FIELD, "Merged into", "Reassessed", "Closed", ATTACKER_ADDRESS_FIELD, TOLD_FIELD}
 
 
 def test_a_known_attacker_address_stays_until_a_new_verdict_names_its_own():
-    # it describes what the alert's evidence holds (which is collected over the scans) and ties the alert to its
-    # incident: a later scan that saw only the sign-ins of its own window names none
+    # it describes what the alert's evidence holds (which is collected over the scans): a later scan that saw only
+    # the sign-ins of its own window names none
     c = center()
     c.ingest("p", [verdict(60, {"User": ANNA, ATTACKER_ADDRESS_FIELD: "203.0.113.9 - a stolen session"})])
     c.ingest("p", [verdict(70, {"User": ANNA, "Session ID": "S1"})])

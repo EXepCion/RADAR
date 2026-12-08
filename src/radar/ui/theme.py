@@ -8,6 +8,8 @@ import functools
 import logging
 import math
 import os
+import queue
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -199,7 +201,12 @@ def px(value: float) -> int:
 # ------------------------------------------------------------------ setup
 def init(root: tk.Tk, dark: bool = False, animations: bool = True) -> None:
     """Load the Fluent theme and fonts once per Tk root, then apply light or dark."""
-    global _scale, _has_sv
+    global _scale, _has_sv, _tk_thread
+    _tk_thread = threading.get_ident()
+    _keep_finalizers_on_the_tk_thread()
+    if not getattr(root, "_radar_drains", False):  # (once per root: init may be called again for it)
+        root._radar_drains = True
+        root.after(DRAIN_MS, _drain, root)
     _scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
     set_animations(animations)
     _fonts(root)
@@ -231,6 +238,91 @@ def init(root: tk.Tk, dark: bool = False, animations: bool = True) -> None:
         log.info("Fluent theme not available (%s), using the Windows theme", exc)
         _has_sv = False
     _apply(root, dark)
+
+
+# ------------------------------------------------- Tk objects let go of on another thread
+# A Tk image, font or variable deletes itself in Tcl when Python lets go of it. On any thread but the Tk thread that
+# call waits for the Tk thread - while that thread may hold a lock the Tk thread waits for (the alert store's, when the
+# cycle collector runs inside a query): RADAR would stand still for good. Off the Tk thread they only leave a note
+# here; the Tk thread deletes them (_drain).
+DRAIN_MS = 200
+_later: "queue.SimpleQueue[tuple[Callable[..., Any], tuple]]" = queue.SimpleQueue()  # (put never blocks or locks)
+_tk_thread: int | None = None
+ORIGINAL_FINALIZERS: dict[type, Callable[[Any], None]] = {}  # class -> its own __del__ (patched once per process)
+
+
+def _off_tk_thread() -> bool:
+    return _tk_thread is not None and threading.get_ident() != _tk_thread
+
+
+def _unset_variable(tkapp: Any, name: str, commands: list[str]) -> None:
+    """What tkinter.Variable.__del__ does, on the Tk thread."""
+    if tkapp.getboolean(tkapp.call("info", "exists", name)):
+        tkapp.globalunsetvar(name)
+    for command in commands:
+        tkapp.deletecommand(command)
+
+
+def _keep_finalizers_on_the_tk_thread() -> None:
+    """Once per process: a Tk image, font or variable let go of on another thread is deleted on the Tk thread."""
+    if ORIGINAL_FINALIZERS:
+        return
+    from PIL import ImageTk
+
+    def image(self: tk.Image) -> None:
+        name = getattr(self, "name", None)
+        if name and _off_tk_thread():
+            self.name = None
+            _later.put((self.tk.call, ("image", "delete", name)))
+        else:
+            ORIGINAL_FINALIZERS[tk.Image](self)
+
+    def font(self: tkfont.Font) -> None:
+        if getattr(self, "delete_font", False) and _off_tk_thread():
+            self.delete_font = False
+            _later.put((self._call, ("font", "delete", self.name)))
+        else:
+            ORIGINAL_FINALIZERS[tkfont.Font](self)
+
+    def variable(self: tk.Variable) -> None:
+        if self._tk is not None and _off_tk_thread():
+            tkapp, self._tk = self._tk, None
+            commands, self._tclCommands = list(self._tclCommands or ()), None
+            _later.put((_unset_variable, (tkapp, self._name, commands)))
+        else:
+            ORIGINAL_FINALIZERS[tk.Variable](self)
+
+    def pillow(cls: type) -> Callable[[Any], None]:
+        def finalizer(self: Any) -> None:
+            if not _off_tk_thread():  # (off it: its tkinter image goes right after, and is noted by image() above)
+                ORIGINAL_FINALIZERS[cls](self)
+        return finalizer
+
+    patches: dict[type, Callable[[Any], None]] = {tk.Image: image, tkfont.Font: font, tk.Variable: variable}
+    for cls in (ImageTk.PhotoImage, ImageTk.BitmapImage):
+        if "__del__" in vars(cls):
+            patches[cls] = pillow(cls)
+    for cls, finalizer in patches.items():
+        ORIGINAL_FINALIZERS[cls] = vars(cls)["__del__"]
+        cls.__del__ = finalizer
+
+
+def _drain(root: tk.Misc) -> None:
+    """On the Tk thread: delete in Tcl what other threads let go of. Every DRAIN_MS while the root lives."""
+    while True:
+        try:
+            call, args = _later.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            call(*args)
+        except Exception:
+            pass  # (its interpreter is gone: there is nothing left to delete)
+    try:
+        if root.winfo_exists():
+            root.after(DRAIN_MS, _drain, root)
+    except tk.TclError:
+        pass  # the root is gone (a later root drains with its own)
 
 
 def _fonts(root: tk.Tk) -> None:

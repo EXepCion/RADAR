@@ -10,13 +10,14 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from dataclasses import dataclass
 from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from . import APP_DISPLAY_NAME, __version__, audio, correlation, disk, incidents, paths, startup, updater
+from . import APP_DISPLAY_NAME, __version__, audio, correlation, disk, paths, stacks, startup, updater
 from . import quiet as quiet_rules
-from .alerts import Alert, AlertCenter
+from .alerts import DISMISSED, SYSTEM_PLUGIN, Alert, AlertCenter
 from . import tenant
 from .auth import AuthManager, AuthRequiredError, TenantChangedError
 from .config import ConfigManager
@@ -31,6 +32,24 @@ log = logging.getLogger(__name__)
 SIGN_IN_LINK = "radar://sign-in"
 IDENTITY_LINK = "radar://identity"
 FRESH_START_LINK = "radar://start-fresh"
+SETTINGS_FILE_LINK = "radar://settings-file"    # open the settings file (Notepad)
+SETTINGS_ASIDE_LINK = "radar://settings-aside"  # keep a settings file that cannot be read aside, go on without it
+SETTINGS_KEY = "settings-file"                  # the notice that the settings file cannot be read
+
+
+def _what(items: list[str]) -> list[str]:
+    """What a list of a scan's problems is about, without the reasons - they change from scan to scan ("the check 'X'
+    (did not finish within 60 s on 48,000 sign-ins)" -> "the check 'X'"): the same checks are the same problem. An
+    item said in other words (without a reason in brackets) is its own."""
+    return sorted({str(x).split(" (")[0].strip() or str(x) for x in items})
+
+
+def _said(items: list[str]) -> list[str]:
+    """A scan's problems as they go into a sentence: without the full stop a reason ends with where more follows
+    ("... unavailable.: accounts ..." -> "... unavailable: accounts ...") or where the sentence ends."""
+    import re
+
+    return [re.sub(r"\.+(?=[:;)]|$)", "", str(x).strip()) for x in items]
 
 
 def _no_connection(exc: BaseException | None) -> bool:
@@ -50,15 +69,42 @@ def _no_connection(exc: BaseException | None) -> bool:
     return False
 
 
+@dataclass
+class ScanRun:
+    """A plugin's run while it lasts, for the watchdog (App.check_stalled): when it began - by the clock, for the user,
+    and by time.monotonic(), for how long it runs - and the thread it runs in."""
+
+    started: datetime
+    since: float
+    thread: int
+    told: bool = False  # the watchdog said it runs long (once per run)
+
+
+def _length(seconds: float) -> str:
+    """How long something has run: '34 minutes', '2 hours 5 minutes'."""
+    minutes = int(seconds // 60)
+    if minutes < 120:
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} hours" + (f" {minutes} minute{'s' if minutes != 1 else ''}" if minutes else "")
+
+
 class App:
+    WATCH_SECONDS = 30      # how often the watchdog looks at the scans that are running
+    SINCE_SECONDS = 120     # a scan that runs longer than this: the tray says since when
+
     def __init__(self, demo: bool = False):
         self.demo = demo
         self.stop_event = threading.Event()
         self._unfinished: dict[str, int] = {}  # plugin id -> scans in a row that ended with an error
         self.cfg = ConfigManager(paths.config_path())
         self.store = Store(paths.db_path())
+        try:  # the tenant the stored data belongs to is kept in radar.db too: a settings file started over keeps it
+            tenant.keep(self.cfg, self.store)
+        except Exception:
+            log.warning("The tenant of the stored data could not be kept in radar.db", exc_info=True)
         self.auth = AuthManager(self.cfg, paths.token_cache_path(),
-                                tenant_guard=lambda tenant_id: tenant.allows(self.cfg, tenant_id))
+                                tenant_guard=lambda tenant_id: tenant.allows(self.cfg, tenant_id, self.store))
         self._next_purge = 0.0  # old alerts are removed at the first tick and then every few hours
         self.restart_requested = False  # set by a fresh start: the caller of run() starts RADAR again
         self.alerts = AlertCenter(self.store)
@@ -77,13 +123,23 @@ class App:
             self.alerts.correlate_all()
             if moved:
                 log.info("%d report(s) moved from the reminders to RADAR > Reports", moved)
+            # RADAR raises no attack-chain alerts any more (radar.ties): those still open are closed once - one the user
+            # brings back afterwards stays (the mark is radar.db's: it goes with the alerts it is about)
+            if not self.store.kv_get("radar", "chains_retired", False):
+                retired = self.alerts.retire_chains()
+                self.store.kv_set("radar", "chains_retired", True)
+                if retired:
+                    log.info("%d open attack-chain alert(s) dismissed: what follows on from what is shown on the alert "
+                             "itself now", retired)
         except Exception:
             log.warning("Stored alerts could not be brought in line with the current rules", exc_info=True)
         self.plugins = PluginManager(self.cfg, self.store, lambda: GraphClient(self.auth, self.stop_event),
                                      paths.user_plugin_dir(), self.stop_event)
         self.plugins.discover()
         self.updates = UpdateChecker(
-            enabled=lambda: not self.demo and bool(self.cfg.get("general", "check_for_updates", default=True)),
+            # (not on the defaults of a settings file that cannot be read: it may have been switched off there)
+            enabled=lambda: not self.demo and not self.cfg.defaults_only
+            and bool(self.cfg.get("general", "check_for_updates", default=True)),
             notified=lambda: str(self.cfg.get("general", "update_notified", default="") or ""),
             remember=lambda version: self.cfg.set("general", "update_notified", value=version))
         self._update_lock = threading.Lock()
@@ -92,12 +148,20 @@ class App:
         self.update_status = ""       # what Settings > New versions shows meanwhile ("" = nothing going on)
         self.pending_install: tuple[Any, str] | None = None  # (checked installer, version): started once run() is over
         self.disk = disk.Watch(
-            read=self.disk_status, enabled=lambda: not self.demo and self.remind_disk,
+            read=self.disk_status, enabled=lambda: not self.demo and not self.cfg.defaults_only and self.remind_disk,
             since=lambda: str(self.store.kv_get("radar", "disk_suspended_since", "") or ""),
             remember=lambda value: self.store.kv_set("radar", "disk_suspended_since", value))
         self.scheduler = Scheduler(self)
         self._ui_queue: queue.Queue = queue.Queue()
         self._running: set[str] = set()
+        # plugin id -> its run while it lasts (the watchdog reads it from its own thread: under the lock)
+        self._scans: dict[str, ScanRun] = {}
+        self._scans_lock = threading.RLock()
+        # the reminders' rows for the tray: counted in the background after a change (reminder_counts)
+        self._counted: tuple[int, int] | None = None
+        self._counted_at = -1  # Store.changes() when they were counted
+        self._counting = False
+        self._count_lock = threading.Lock()
         self.last_scan: datetime | None = None
         self.last_error: str | None = None
         self.offline = False  # the last scan found no connection to Microsoft (it is tried again, nothing is wrong)
@@ -105,6 +169,8 @@ class App:
         self.root: tk.Tk | None = None
         self.reminders = None
         self.tray = None
+        self._settings_said: tuple[str | None, bool] | None = None  # (error, on the defaults) the notice last said
+        self._settings_checked()
 
     # ================================================================ run
     def run(self, on_ready: Callable[["App"], None] | None = None) -> None:
@@ -123,13 +189,17 @@ class App:
         self.tray.start()
         if not self.demo:
             self.tell_update_outcome()  # (an update started by Update now: did it go through?)
-            self._background(self.settle_after_update, name="settle")  # (reads the local history only)
+            if not self.cfg.defaults_only:  # (not with the default settings: once the settings file is read)
+                self._background(self.settle_after_update, name="settle")  # (reads the local history only)
             self._background(self.sign_in_quietly, name="sign-in")
             self.scheduler.start()
+            self.start_watchdog()
         self.root.after(150, self._pump)
         if self.alerts.count_active():  # at logon: only demand attention if something is unseen
             self.root.after(3000, lambda: self.reminders.show(attention=self.alerts.count_unseen() > 0))
-        if not self.demo and not self.setup_done:  # a new installation (or one whose set-up never worked)
+        # a new installation (or one whose set-up never worked) - not one whose settings file cannot be read: its
+        # reminder says what to do
+        if not self.demo and not self.cfg.defaults_only and not self.setup_done:
             self.root.after(1200, lambda: self.show_setup(run_now=self.auth.configured))
         elif not self.demo and bool(self.cfg.get("general", "open_main_at_start", default=False)):
             self.root.after(1200, self.show_main)
@@ -217,6 +287,7 @@ class App:
         """Called by the scheduler on every tick (background thread)."""
         if self.cfg.reload_if_changed():
             self.on_alerts_changed()
+        self._settings_checked()
         if self.alerts.wake_due_snoozes():
             self.ui_call(self.reminders.show, True)
             self.on_alerts_changed()
@@ -224,7 +295,8 @@ class App:
             self.check_for_update()
         if self.disk.due():
             self.check_disk()
-        if time.monotonic() >= self._next_purge:
+        # (not by the default retention times while the settings file could not be read)
+        if time.monotonic() >= self._next_purge and not self.cfg.defaults_only:
             self._next_purge = time.monotonic() + 6 * 3600
             self.purge_old_alerts()
             self.close_stale_alerts()
@@ -247,22 +319,23 @@ class App:
 
     def settle_after_update(self) -> int:
         """Once after an update: the open reminders are judged again with the rules as they are now, from the
-        sign-ins kept on this PC (nothing is read from Microsoft Graph). A rating may go down, several reminders
-        about one thing become one, and chains that no longer hold leave. Returns how many reminders changed."""
+        sign-ins kept on this PC (nothing is read from Microsoft Graph). A rating may go down, and several reminders
+        about one thing become one. Returns how many reminders changed."""
         if str(self.cfg.get("general", "rules_settled_for", default="") or "") == __version__:
             return 0
         changed = 0
         try:
+            # (nothing waits for this: a scan may store findings meanwhile - what it stored after this read stands)
+            as_read = self.alerts.open_as_stored()
             for rt in self.plugins.ordered():
                 if not self.plugins.is_enabled(rt.plugin.id):
                     continue
                 for f in rt.plugin.reevaluate(self.plugins.build_context(rt.plugin.id), self.SETTLE_HOURS):
-                    if self.alerts.replace_assessment(f, self.min_severity()):
+                    if self.alerts.replace_assessment(f, self.min_severity(), as_read):
                         changed += 1
                     elif self.alerts.any_open(f.supersedes):  # one reminder in the place of several open ones
                         self.alerts.ingest(rt.plugin.id, [f], self.min_severity())
                         changed += 1
-            self._update_chains()
             self.cfg.set("general", "rules_settled_for", value=__version__)
         except Exception:
             log.exception("The open reminders could not be judged again after the update")
@@ -275,8 +348,12 @@ class App:
     # ------------------------------------------------------- dismissing
     def dismiss_alerts(self, ids: Any, parent: Any = None) -> list[int]:
         """Dismiss reminders. What goes with them (the open steps of a chain, or the chain whose last open steps
-        these are) is offered along: one decision should not leave half of it open. Returns what was dismissed."""
-        ids = [int(i) for i in ids]
+        these are) is offered along: one decision should not leave half of it open. Returns what was dismissed.
+        ``ids``: alert ids - or the alerts as a window showed them: one a scan made worse meanwhile stays (it pops up),
+        as does what changed after the question listed it (AlertCenter.dismiss_shown)."""
+        ids = list(ids)
+        shown = {a.id: a for a in ids if isinstance(a, Alert)}
+        ids = [a.id if isinstance(a, Alert) else int(a) for a in ids]
         if not ids:
             return []
         try:
@@ -286,8 +363,10 @@ class App:
             extra = []
         if extra and self.ask_companions(extra, parent):
             ids += [a.id for a in extra]
-        self.alerts.dismiss(ids)
-        return ids
+            shown.update((a.id, a) for a in extra)
+        self.alerts.dismiss([i for i in ids if i not in shown])
+        done = set(self.alerts.dismiss_shown(shown.values()))
+        return [i for i in ids if i not in shown or i in done]
 
     def ask_companions(self, extra: list[Alert], parent: Any = None) -> bool:
         from .ui import confirm
@@ -342,11 +421,28 @@ class App:
         rt = self.plugins.get(plugin_id)
         if rt is None:
             return True
+        if self.cfg.defaults_only:  # the settings file could not be read at start: no scan on the defaults (notice)
+            self.last_error = "the settings file cannot be read"
+            return False
         self._running.add(plugin_id)
+        with self._scans_lock:  # (for the watchdog: when it began, and where it runs)
+            self._scans[plugin_id] = ScanRun(datetime.now(timezone.utc), time.monotonic(), threading.get_ident())
         self._refresh_tray()
         try:
             findings = self.plugins.run(plugin_id, defer=True)  # (its bookmarks move when the findings are stored)
             self.offline = False
+            # the scan counts as done once its findings are stored: an alert store that cannot be written (a full
+            # disk, a damaged radar.db) is a scan that did not finish - not "OK"
+            self.last_error = None
+            self._auth_failures = 0
+            for key in ("auth-required", "other-tenant", f"forbidden:{plugin_id}"):
+                self.alerts.resolve_system(key)
+            if not self.setup_done:  # it works now (a role that was assigned in the meantime, a later sign-in ...)
+                self._setup_finished(scan=False)
+            self.deliver(plugin_id, findings)
+            self.plugins.delivered(plugin_id)  # the findings are stored: now the plugin moves its bookmarks
+            self.last_scan = datetime.now(timezone.utc)
+            self._unfinished.pop(plugin_id, None)
         except TenantChangedError:
             self._other_tenant()
             return False
@@ -380,64 +476,63 @@ class App:
                     "Required: " + ", ".join(rt.plugin.permissions or ["see plugin documentation"])
                     + f". Signed in as {self.auth.account or 'unknown'}.",
                     [("Open the connection check", IDENTITY_LINK), ("Sign in with a different account", "radar://sign-in-select")])
-            else:
-                self.last_error = f"{rt.plugin.name}: {exc}"
+            else:  # (Microsoft answering 429, 5xx after the client's retries, 400 ...): a scan that did not finish
                 log.warning("Plugin %s failed: %s", plugin_id, exc)
+                return self._scan_failed(plugin_id, rt.plugin.name, str(exc))
             return False
         except Exception as exc:
             if _no_connection(exc):
                 return self._no_connection_now(plugin_id, exc)
             self.offline = False
-            self.last_error = f"{rt.plugin.name}: {type(exc).__name__}: {exc}"
             log.exception("Plugin %s crashed", plugin_id)
-            self._unfinished[plugin_id] = self._unfinished.get(plugin_id, 0) + 1
-            if self._unfinished[plugin_id] >= 2:  # (once may be a hiccup; RADAR tries again either way)
-                self._report_problem(
-                    f"incomplete:{plugin_id}", f"{rt.plugin.name}: the last scans did not finish",
-                    f"{self._unfinished[plugin_id]} scans in a row ended with an error ({type(exc).__name__}: {exc}). "
-                    "What was read is kept: it is judged as soon as a scan finishes.",
-                    "RADAR tries again with every scan. If this stays, the log (RADAR > Settings > About) says more.", [])
-            return False
+            return self._scan_failed(plugin_id, rt.plugin.name, f"{type(exc).__name__}: {exc}")
         finally:
             self._running.discard(plugin_id)
+            self._scan_ended(plugin_id)
             self._refresh_tray()
 
-        self.last_error = None
-        self._auth_failures = 0
-        self.last_scan = datetime.now(timezone.utc)
-        for key in ("auth-required", "other-tenant", f"forbidden:{plugin_id}"):
-            self.alerts.resolve_system(key)
-        if not self.setup_done:  # it works now (a role that was assigned in the meantime, a later sign-in ...)
-            self._setup_finished(scan=False)
-        self.deliver(plugin_id, findings)
-        self.plugins.delivered(plugin_id)  # the findings are stored: now the plugin moves its bookmarks
-        self._unfinished.pop(plugin_id, None)
         from . import linkify
 
+        # each kind of problem is a notice of its own, and said again (it pops) when a problem is new to it - also
+        # after the notice before was dismissed; the same checks are the same problem, whatever their reasons say now
         left = self.plugins.incomplete(plugin_id)
         failing = self.plugins.failing(plugin_id)
+        self.alerts.resolve_system(f"unfinished:{plugin_id}")  # (this scan finished)
         if left:
             self._report_problem(
                 f"incomplete:{plugin_id}", f"{rt.plugin.name}: not everything could be judged",
-                linkify.cut_list(left, 600, "; ")
-                + ". What was read is kept and judged again by every scan until this works.",
-                "Nothing is lost meanwhile. If this stays, the log (RADAR > Settings > About) says more.", [])
-        elif failing:
-            # a check that failed scan after scan: the scans go on without it. Said once (the same reminder as "not
-            # everything could be judged" before), until it works again - the scans themselves did not fail
-            one = len(failing) == 1
-            if self.alerts.raise_system(
-                    f"incomplete:{plugin_id}",
-                    f"{rt.plugin.name}: {'a check keeps' if one else f'{len(failing)} checks keep'} failing",
-                    linkify.cut_list(failing, 600, "; ")
-                    + f". {'It' if one else 'They'} failed in several scans in a row, so RADAR "
-                    f"now judges without {'it' if one else 'them'}: everything else is checked as usual. "
-                    f"{'It is' if one else 'They are'} tried again with every scan; this reminder goes when "
-                    f"{'it works' if one else 'they work'} again.",
-                    "If this stays, the log (RADAR > Settings > About) says more."):
-                self.ui_call(self.reminders.show, True)
+                linkify.cut_list(_said(left), 600, "; ")
+                + ". What was read is kept: the next scan judges it again.",
+                "Nothing is lost meanwhile. If this stays, the log (RADAR > Settings > About) says more.", [],
+                what=_what(left))
         else:
             self.alerts.resolve_system(f"incomplete:{plugin_id}")
+        if failing:
+            # what keeps failing (a check given up for these sign-ins, a part of the directory that cannot be read):
+            # the scans go on without it. Said until it works again - the scans themselves did not fail
+            one = len(failing) == 1
+            self._tell(
+                f"failing:{plugin_id}",
+                f"{rt.plugin.name}: scans go on without "
+                + (_what(failing)[0] if one else f"{len(failing)} of their parts"),
+                linkify.cut_list(_said(failing), 600, "; ")
+                + f". {'It is' if one else 'They are'} tried again with every scan; everything else is checked as "
+                f"usual. This reminder goes by itself when {'it gets' if one else 'they get'} through again.",
+                "If this stays, the log (RADAR > Settings > About) says more.", what=_what(failing))
+        else:
+            self.alerts.resolve_system(f"failing:{plugin_id}")
+        # reading that does not keep up (what is read waits longer and longer): neither a failure nor an incomplete
+        # scan - a reminder of its own, said once and left as it was said (what is unread changes with every scan),
+        # until the plugin keeps up again
+        behind = self.plugins.behind(plugin_id)
+        if behind:
+            if self.alerts.raise_system(
+                    f"behind:{plugin_id}", f"{rt.plugin.name}: reading is behind", " ".join(behind),
+                    "This reminder goes by itself once everything is read. The log (RADAR > Settings > About) says how "
+                    "long each scan read.", update=False):
+                self.ui_call(self.reminders.show, True)
+        else:
+            self.alerts.resolve_system(f"behind:{plugin_id}")
         return True
 
     def _no_connection_now(self, plugin_id: str, exc: BaseException) -> bool:
@@ -447,16 +542,130 @@ class App:
         log.warning("No connection to Microsoft (%s): %s is tried again", type(exc).__name__, plugin_id)
         return False
 
+    # ------------------------------------------------------- the watchdog
+    def start_watchdog(self) -> threading.Thread:
+        """The watchdog thread (see check_stalled). It ends with RADAR."""
+        thread = threading.Thread(target=self._watch, name="watchdog", daemon=True)
+        thread.start()
+        return thread
+
+    def _watch(self) -> None:
+        """Every WATCH_SECONDS a look at the scans that are running, until RADAR ends. Time the PC spent asleep is no
+        scan's: a wake-up far later than asked for moves the start of every running scan on by what was over."""
+        last = time.monotonic()
+        while not self.stop_event.wait(self.WATCH_SECONDS):
+            now = time.monotonic()
+            over, last = now - last - self.WATCH_SECONDS, now
+            try:
+                if over > self.WATCH_SECONDS:
+                    self._slept(over)
+                self.check_stalled(now)
+                if self._running:
+                    self._refresh_tray()  # (it says since when, once a scan runs long)
+            except Exception:
+                log.exception("The watchdog could not look at the running scans")
+
+    def _slept(self, seconds: float) -> None:
+        """The PC slept (or RADAR stood still) for ``seconds``: not counted as time the running scans took."""
+        with self._scans_lock:
+            for run in self._scans.values():
+                run.since += seconds
+
+    def check_stalled(self, now: float | None = None) -> list[str]:
+        """The watchdog's look (any thread; ``now``: time.monotonic()). A scan that has run for longer than
+        ``general.scan_warn_minutes`` (0: never) is said once per run - in the log with the stack of its thread, and as
+        a reminder with where it is in plain words. Nothing is stopped: Python cannot stop a thread from outside (the
+        sign-in scan keeps each of its checks to a time limit itself). Returns the plugins said now."""
+        try:
+            limit = float(self.cfg.get("general", "scan_warn_minutes", default=30) or 0) * 60
+        except (TypeError, ValueError):
+            limit = 30 * 60.0
+        if limit <= 0:
+            return []
+        now = time.monotonic() if now is None else now
+        said = []
+        # (under the lock: the end of a run - _scan_ended - takes its reminder back only once it is there)
+        with self._scans_lock:
+            for plugin_id, run in self._scans.items():
+                if run.told or now - run.since <= limit:
+                    continue
+                frames = stacks.of_thread(run.thread)
+                if not frames:  # (its thread is gone: the run is ending right now)
+                    continue
+                run.told = True
+                self._say_stalled(plugin_id, run, frames, now - run.since)
+                said.append(plugin_id)
+        if said:
+            self._refresh_tray()
+        return said
+
+    def _say_stalled(self, plugin_id: str, run: ScanRun, frames: list[stacks.Frame], seconds: float) -> None:
+        rt = self.plugins.get(plugin_id)
+        name = rt.plugin.name if rt else plugin_id
+        where = stacks.place(frames, 3)
+        now_doing = stacks.doing(frames) + (f": {where}" if where else "")
+        log.warning("%s: a scan has been running for %s (since %s) - it is %s. Its thread right now (the innermost "
+                    "last):\n%s", name, _length(seconds), timefmt.stamp(run.started), now_doing,
+                    stacks.stack_text(frames))
+        if self.alerts.raise_system(
+                f"stalled:{plugin_id}", f"{name}: a scan has been running for {_length(seconds)}",
+                f"It started {timefmt.stamp(run.started)} and has not ended. Right now it is {now_doing}. Nothing is "
+                "lost: what it has read is kept and waits to be judged. RADAR cannot stop a scan from outside; this "
+                "reminder goes when the scan ends.",
+                "If it does not end: quit RADAR (Exit in the menu of its icon) and start it again - the next scan goes "
+                "on from where the last complete one ended. The log (RADAR > Settings > About) says more: where the "
+                "scan was, step by step."):
+            self.ui_call(self.reminders.show, True)
+
+    def _scan_ended(self, plugin_id: str) -> None:
+        """A run is over, however it ended: what the watchdog said about it goes, and the log says how long it took."""
+        with self._scans_lock:
+            run = self._scans.pop(plugin_id, None)
+            if run is None or not run.told:
+                return
+            try:
+                self.alerts.resolve_system(f"stalled:{plugin_id}")
+            except Exception:
+                log.exception("The reminder that a scan runs long could not be taken back")
+        rt = self.plugins.get(plugin_id)
+        log.info("%s: the scan that ran long ended after %s", rt.plugin.name if rt else plugin_id,
+                 _length(time.monotonic() - run.since))
+        self.ui_call(self._refresh_reminders_if_visible)
+
+    def scanning_since(self, now: float | None = None) -> datetime | None:
+        """When the oldest scan still running began - once it has run for longer than SINCE_SECONDS (None: none has)."""
+        now = time.monotonic() if now is None else now
+        with self._scans_lock:
+            return min((run.started for run in self._scans.values() if now - run.since >= self.SINCE_SECONDS),
+                       default=None)
+
+    def _since_text(self) -> str:
+        """' since 07:50 UTC+1' (the day too when it began on another one) for a scan that runs long, else ''."""
+        since = self.scanning_since()
+        if since is None:
+            return ""
+        same_day = since.astimezone().date() == datetime.now().astimezone().date()
+        return f" since {timefmt.clock(since) if same_day else timefmt.stamp(since)}"
+
     # ------------------------------------------------------- reminders switched off
     def quiet_entries(self) -> list[quiet_rules.Quiet]:
         return quiet_rules.active(self.cfg)
 
     def quiet_alert(self, alert: Alert, subject: str, days: float) -> quiet_rules.Quiet:
         """'Don't remind me about this again': the alert's rule, for one account or application it is about, for a
-        time. The alert itself is dismissed."""
+        time. The alert itself is dismissed - and with it what it stands for in the reminders (its earlier steps and
+        earlier alerts of its rule that are still open, radar.ui.story): those are dismissed, their rules stay on."""
+        from .ui import story
+
         entry = quiet_rules.add(self.cfg, alert, subject, days)
         log.info("Reminders of rule %s switched off for one subject until %s", alert.rule_id, entry.until.isoformat())
-        self.alerts.dismiss([alert.id])
+        try:
+            along = story.covered(self.alerts, alert)
+        except Exception:
+            log.exception("What an alert stands for could not be worked out")
+            along = []
+        # (as the window showed it: one a scan made worse meanwhile stays and pops up - the entry covers what was seen)
+        self.alerts.dismiss_shown([alert, *along])
         self.on_alerts_changed()
         main = getattr(self, "_main", None)
         if main is not None and main.exists():  # Settings > Reminders lists it
@@ -474,43 +683,70 @@ class App:
         return rule_id
 
     def deliver(self, plugin_id: str, findings: list[Finding]) -> list[Alert]:
-        popped = self.alerts.ingest(plugin_id, findings, self.min_severity(), quiet=self.quiet_entries())
-        popped += self._update_chains()
+        # (what a finding follows on from - radar.ties - is worked out inside ingest; it may bring an earlier
+        #  alert back as well)
+        # an application switched off by its name: by its id, when the directory holds one of that name (it may ask
+        # Graph: before the ingest, outside its transaction)
+        quiet_rules.pin(self.cfg, findings, named=lambda name: self.resolver.apps_named(name))
+        min_severity, quiet = self.min_severity(), self.quiet_entries()  # (the settings: read before, not inside)
+        # one delivery is stored whole or not at all: one that fails partway (a full disk for a moment) leaves nothing
+        # behind, and the next one stores it whole - and pops what is new. (The alert center's lock first: ingest takes
+        # it and then the store's, as everything else does; nothing inside asks the settings or the windows.)
+        with self.alerts._lock, self.store.transaction():
+            popped = self.alerts.ingest(plugin_id, findings, min_severity, quiet=quiet)
         if popped:
             log.info("%d new alert(s) from %s: %s", len(popped), plugin_id, "; ".join(a.title for a in popped))
             self.ui_call(self.reminders.show, True)
-            self.ui_call(self._refresh_open_windows)  # incidents, history and open alert details follow too
+            self.ui_call(self._refresh_open_windows)  # the main window, history and open alert details follow too
         else:
             self.ui_call(self._refresh_reminders_if_visible)
         self._refresh_tray()
         return popped
 
-    def _update_chains(self) -> list[Alert]:
-        """Attack-chain correlation over all alerts of the last days (any status, signals and Info included)."""
-        from . import chains
-
-        if not self.cfg.get("general", "attack_chains", default=True):
-            return []
-        try:
-            recent = self.alerts.since(datetime.now(timezone.utc) - timedelta(days=chains.LOOKBACK_DAYS + 1))
-            now = datetime.now(timezone.utc)
-            found = chains.chain_findings(recent, now) + chains.spread_findings(recent, now)
-            popped = self.alerts.ingest(chains.CHAIN_PLUGIN, found, self.min_severity())
-            # chains whose steps no longer add up (dismissed with the chain in view, judged anew) leave the reminders
-            gone = self.alerts.settle_summaries(chains.CHAIN_PLUGIN, found, now - timedelta(days=chains.LOOKBACK_DAYS),
-                                                self.min_severity())
-            if gone:
-                log.info("%d attack chain(s) no longer hold and left the reminders", gone)
-            return popped
-        except Exception:
-            log.exception("Attack-chain correlation failed")
-            return []
-
     def _report_problem(self, key: str, title: str, summary: str, recommendation: str,
-                        links: list[tuple[str, str]]) -> None:
+                        links: list[tuple[str, str]], what: list[str] | None = None) -> None:
         self.last_error = title
-        if self.alerts.raise_system(key, title, summary, recommendation, links):
+        self._tell(key, title, summary, recommendation, links, what)
+
+    def _tell(self, key: str, title: str, summary: str, recommendation: str = "",
+              links: list[tuple[str, str]] | None = None, what: list[str] | None = None) -> None:
+        """A notice of RADAR's own. It pops once - and again when ``what`` (the problems themselves, not their
+        wording) holds one that was not said under ``key`` the last time, also when that notice was dismissed. Fewer
+        of them, or the same in other words, only update its text. (A notice an earlier version left dismissed, with
+        nothing said yet: about other problems.)"""
+        if what is not None:
+            said = self.store.kv_get("notices", key)
+            if not isinstance(said, list):  # (nothing said yet)
+                row = self.store.query_one("SELECT status FROM alerts WHERE key=?", (f"{SYSTEM_PLUGIN}:{key}",))
+                said = [] if row is not None and row["status"] == DISMISSED else list(what)
+            if set(what) - set(said):
+                self.alerts.resolve_system(key)
+            self.store.kv_set("notices", key, list(what))
+        if self.alerts.raise_system(key, title, summary, recommendation, links or []) and self.reminders is not None:
             self.ui_call(self.reminders.show, True)
+
+    def _scan_failed(self, plugin_id: str, name: str, why: str) -> bool:
+        """A scan that ended with an error (RADAR tries again either way): said once two in a row did - once may be a
+        hiccup. When not even the notice can be stored (the alert store itself is what fails), the tray says it, once.
+        Returns False (the scan's result)."""
+        self.last_error = f"{name}: {why}"
+        rt = self.plugins.get(plugin_id)
+        if rt is not None:  # (the plugin's own line too: its part may have gone well, the scan did not)
+            rt.last_error = why
+        failed = self._unfinished[plugin_id] = self._unfinished.get(plugin_id, 0) + 1
+        if failed >= 2:
+            title = f"{name}: the last scans did not finish"
+            try:
+                self._report_problem(
+                    f"unfinished:{plugin_id}", title,
+                    f"{failed} scans in a row ended with an error ({why}). What was read is kept: it is judged as soon "
+                    "as a scan finishes.",
+                    "RADAR tries again with every scan. If this stays, the log (RADAR > Settings > About) says more.", [])
+            except Exception:
+                log.exception("The notice that the scans of %s do not finish could not be stored", plugin_id)
+                if failed == 2 and self.tray:
+                    self.tray.notify(f"{title} ({why})."[:250])
+        return False
 
     def _refresh_reminders_if_visible(self) -> None:
         if self.reminders and self.reminders.visible:
@@ -518,7 +754,7 @@ class App:
         self._refresh_open_windows()
 
     def _refresh_open_windows(self) -> None:
-        """Every open window that shows stored alerts follows a change (Tk thread): the incidents, the alert
+        """Every open window that shows stored alerts follows a change (Tk thread): the main window, the alert
         history, and the details of each alert that is open - no window keeps showing what was true when it was
         opened."""
         self._refresh_history_if_open()
@@ -536,37 +772,9 @@ class App:
                 log.exception("Open alert details could not be updated")
 
     def _refresh_history_if_open(self) -> None:
-        for name in ("_history", "_incidents"):
-            win = getattr(self, name, None)
-            if win is not None and win.exists():
-                win.refresh()
-        for key, win in list(getattr(self, "_incident_windows", {}).items()):
-            if win.exists():
-                win.refresh()
-            else:
-                del self._incident_windows[key]
-
-    def open_incident(self, incident_id: str) -> bool:
-        """One incident in a window of its own (Tk thread): opened, or brought to the front."""
-        from . import incidents
-        from .ui.incident import IncidentWindow
-
-        windows = self.__dict__.setdefault("_incident_windows", {})
-        win = windows.get(incident_id)
+        win = getattr(self, "_history", None)
         if win is not None and win.exists():
-            win.focus()
-            return True
-        now = datetime.now(timezone.utc)
-        found = incidents.group(self.alerts.since(now - timedelta(days=incidents.LOOKBACK_DAYS + 1)), now)
-        incident = next((i for i in found if i.id == incident_id), None)
-        if incident is None:
-            return False
-        label = str(self.cfg.get("general", "default_snooze", default="15 minutes"))
-        from .ui.reminder import SNOOZE_CHOICES
-
-        windows[incident_id] = IncidentWindow(self.root, self, incident, snooze_minutes=dict(SNOOZE_CHOICES).get(label, 15),
-                                              snooze_label=label)
-        return True
+            win.refresh()
 
     def _refresh_tray(self) -> None:
         if self.tray:
@@ -582,7 +790,7 @@ class App:
         self.show_main("history")
 
     # ============================================================ main window
-    def _open_main(self, page: str = "incidents", sub: str | None = None):
+    def _open_main(self, page: str = "search", sub: str | None = None):
         """The main window on this page (Tk thread): opened, or brought to the front."""
         from .ui.main import MainWindow
 
@@ -595,17 +803,9 @@ class App:
         return win
 
     def show_main(self, page: str | None = None, sub: str | None = None) -> None:
-        """Tray > Open RADAR: search, incidents, attacks, history, reports and the settings in one window. Without a
-        page named it opens on what needs attention: the incidents while one is open, the search otherwise."""
-        self.ui_call(lambda: self._open_main(page or self.start_page(), sub))
-
-    def start_page(self) -> str:
-        try:
-            now = datetime.now(timezone.utc)
-            alerts = self.alerts.since(now - timedelta(days=incidents.LOOKBACK_DAYS + 1))
-            return "incidents" if any(i.open for i in incidents.group(alerts, now)) else "search"
-        except Exception:  # noqa: BLE001 - whatever is wrong with the alerts, the window opens
-            return "incidents"
+        """Tray > Open RADAR: search, attacks, history, reports and the settings in one window. Without a page named it
+        opens on the search (what needs a look comes up as a reminder)."""
+        self.ui_call(lambda: self._open_main(page or "search", sub))
 
     # ================================================================ search
     OPENED_LAST = 6   # how many of the things opened last the search page offers
@@ -665,14 +865,15 @@ class App:
         from . import search as finder
 
         now = datetime.now(timezone.utc)
-        alerts = self.alerts.since(now - timedelta(days=max(finder.DAYS, incidents.LOOKBACK_DAYS) + 1))
+        alerts = self.alerts.since(now - timedelta(days=finder.DAYS + 1))
         names = self.store.kv_get(f"plugin:{self.ATTACK_PLUGIN}", "asn_names", {}) or {}
         history = self.search_history()
         if history is None:
             return finder.AccountView(user_id, user_id)
         try:
             settings = self.cfg.get("plugins", self.ATTACK_PLUGIN, "settings", default={}) or {}
-            return finder.account_view(user_id, history, self._directory(), alerts, incidents.group(alerts, now), now, names, settings=settings)
+            return self._with_follows(finder.account_view(user_id, history, self._directory(), alerts, now, names,
+                                                          settings=settings))
         finally:
             history.close()
 
@@ -681,15 +882,25 @@ class App:
         from . import search as finder
 
         now = datetime.now(timezone.utc)
-        alerts = self.alerts.since(now - timedelta(days=max(finder.DAYS, incidents.LOOKBACK_DAYS) + 1))
+        alerts = self.alerts.since(now - timedelta(days=finder.DAYS + 1))
         names = self.store.kv_get(f"plugin:{self.ATTACK_PLUGIN}", "asn_names", {}) or {}
         history = self.search_history()
         if history is None:
             return finder.AccountView(key, key, kind=kind, key=key)
         try:
-            return finder.thing_view(kind, key, history, self._directory(), alerts, incidents.group(alerts, now), now, names)
+            return self._with_follows(finder.thing_view(kind, key, history, self._directory(), alerts, now, names))
         finally:
             history.close()
+
+    def _with_follows(self, view):
+        """A page's open alerts with the line the reminders show under them: what each follows on from."""
+        from .ui import story
+
+        try:
+            view.follows = story.follows_of(self.alerts, view.open_alerts)
+        except Exception:
+            log.exception("What the open alerts follow on from could not be read")
+        return view
 
     def search_age(self) -> str:
         """How old what the search reads is: '30 days, up to 07:50 UTC+1' (the last scan that finished)."""
@@ -731,16 +942,6 @@ class App:
     def open_account_in_entra(self, user_id: str) -> None:
         webbrowser.open("https://entra.microsoft.com/#view/Microsoft_AAD_UsersAndTenants/UserProfileMenuBlade/~/overview/userId/"
                         + quote(str(user_id), safe=""))
-
-    def show_incidents(self, select: str | None = None) -> None:
-        """Alerts that belong to one story (same account or same attacker address), as one incident each.
-        ``select``: the incident to show (from the link in an alert's details)."""
-        def show() -> None:
-            self._open_main("incidents")
-            win = getattr(self, "_incidents", None)
-            if select and win is not None and win.exists():
-                win.select(select)
-        self.ui_call(show)
 
     def offices_editor(self, parent: Any, on_close: Callable[[], None]):
         """The offices editor as a page (Settings > Offices): what is stored now, suggestions in the background."""
@@ -806,18 +1007,6 @@ class App:
         self._background(work, name="host-suggestions")
         return win
 
-    def incident_of(self, alert: Alert):
-        """The incident a stored alert belongs to (radar.incidents), or None."""
-        from . import incidents
-
-        if not alert.id:
-            return None
-        now = datetime.now(timezone.utc)
-        for incident in incidents.group(self.alerts.since(now - timedelta(days=incidents.LOOKBACK_DAYS + 1)), now):
-            if any(a.id == alert.id for a in incident.alerts):
-                return incident
-        return None
-
     def on_alerts_dismissed(self) -> None:
         """Reminders were dismissed from another window: the reminders, the history and the tray follow."""
         self._refresh_tray()
@@ -833,10 +1022,55 @@ class App:
         self.reminders.show(attention=False)
 
     # ========================================================= tray state
+    def reminder_counts(self) -> tuple[int, int]:
+        """What the reminders list: their rows - one for each decision, an alert stands for its earlier open steps
+        (radar.ui.story) - and how many of them hold something new. Only read here, on whichever thread asks (the
+        tray's, the Tk thread, a scan): they are counted in the background after a change, a moment behind it (_count).
+        Before the first count: the open alerts themselves."""
+        with self._count_lock:
+            counted = self._counted
+            due = not self._counting and self.store.changes() != self._counted_at
+            if due:
+                self._counting = True
+        if due:
+            self._background(self._count, name="count")
+        if counted is None:
+            return self.alerts.count_active(), self.alerts.count_unseen()
+        return counted
+
+    def _count(self) -> None:
+        """The reminders' rows counted (a background thread) - again if the store changed meanwhile - then the tray
+        shows them."""
+        from .ui import story
+
+        try:
+            while True:
+                at = self.store.changes()
+                try:
+                    counted = story.counts(self.alerts)
+                except Exception:
+                    if self.stop_event.is_set():
+                        raise
+                    log.exception("The reminders could not be counted")
+                    counted = self._counted  # (the numbers before stay: counted again after the next change)
+                with self._count_lock:
+                    self._counted, self._counted_at = counted, at
+                    self._counting = again = self.store.changes() != at
+                if not again:
+                    break
+        except Exception:  # (RADAR is stopping: its store is closed - nothing to count, nothing to say)
+            with self._count_lock:
+                self._counting = False
+            log.debug("The reminders were not counted", exc_info=True)
+            return
+        self._refresh_tray()
+
     def tray_state(self) -> tuple[str, str]:
-        n = self.alerts.count_active()
+        n, unseen = self.reminder_counts()
         if self.paused:
             state, text = "paused", "monitoring paused"
+        elif self.cfg.defaults_only:  # the settings file could not be read at start: RADAR does not scan (notice)
+            state, text = "warn", "settings file cannot be read"
         elif not self.demo and not self.setup_done:
             state, text = "warn", "set-up not finished"
         elif self.auth.state == "other_tenant":
@@ -844,12 +1078,14 @@ class App:
         elif self.auth.state == "required":
             state, text = "warn", "sign-in required"
         elif n:
-            unseen = self.alerts.count_unseen()
-            state, text = "alert", f"{n} active alert{'s' if n != 1 else ''}" + (f", {unseen} new" if unseen else "")
+            state, text = "alert", f"{n} reminder{'s' if n != 1 else ''}" + (f", {unseen} new" if unseen else "")
+            if max(self._unfinished.values(), default=0) >= 2:  # (scans that keep failing are not hidden behind them)
+                text += " - the last scans failed"
         elif self.last_error:
             state, text = "warn", "no connection, trying again" if self.offline else "last scan failed"
         elif self._running:
-            state, text = "busy", "scanning..."
+            since = self._since_text()  # (a scan that runs long says since when)
+            state, text = "busy", f"scanning{since}" if since else "scanning..."
         else:
             state = "ok"
             text = f"last scan {timefmt.clock(self.last_scan)}" if self.last_scan else "starting..."
@@ -860,7 +1096,7 @@ class App:
             return "Status: paused"
         if self._running:
             names = self.running_names()
-            return f"Status: scanning ({', '.join(names)})"
+            return f"Status: scanning{self._since_text()} ({', '.join(names)})"
         if self.auth.state == "required":
             return "Status: sign-in required"
         if self.last_error:
@@ -943,10 +1179,12 @@ class App:
             corr = entity.value if action == "view_correlation" else (row or {}).get("Correlation ID", "")
             self.view_audit(audit_id, corr, row)
         elif action == "open_alert":
-            if not self.open_alert_titled(entity.value):
+            ref = str(getattr(entity, "ref", "") or "")
+            alert = self.alerts.get(int(ref)) if ref.isdigit() else None   # (a link that names the very alert)
+            if alert is not None:
+                self.reminders.open_details(alert)
+            elif not self.open_alert_titled(entity.value):
                 say(f"Alert '{entity.short}' is no longer stored (purged after the retention period).", True)
-        elif action == "open_incident":
-            self.show_incidents(select=entity.value)
         else:
             self._resolve_and_open(entity, action, say)
 
@@ -1009,7 +1247,7 @@ class App:
         self._background(work, name="fetch-audit")
 
     def open_alert_titled(self, title: str) -> bool:
-        """Open the stored alert with this title (a step of an attack chain, a correlated alert)."""
+        """Open the stored alert with this title (an earlier step, a correlated alert)."""
         alert = self.alerts.find_by_title(title)
         if alert is None:
             return False
@@ -1791,6 +2029,12 @@ class App:
     def _setup_checked(self, win: Any, checks: list) -> None:
         from . import setup_check
 
+        if self.cfg.defaults_only:  # signing in may work on the defaults - RADAR does not scan on them
+            checks = [setup_check.Check(
+                "settings", "Settings file", False, True,
+                f"its settings file cannot be read ({self.cfg.last_error}).",
+                "Correct it first (the reminder 'RADAR's settings file cannot be read' opens it), or choose 'Start "
+                "with the default settings' there; then check again.")] + list(checks)
         win.finished(checks)
         if setup_check.working(checks):
             self._setup_finished(scan=True)
@@ -1838,11 +2082,94 @@ class App:
             self.start_fresh()
         elif url == disk.SETTINGS_LINK:
             self.open_disk_settings()
+        elif url == SETTINGS_FILE_LINK:
+            self.open_config()
+        elif url == SETTINGS_ASIDE_LINK:
+            self.set_settings_aside()
         else:
             webbrowser.open(url)
 
     def open_config(self) -> None:
         subprocess.Popen(["notepad.exe", str(paths.config_path())])
+
+    def _settings_checked(self) -> None:
+        """A settings file that cannot be read (a slip in an edit, a damaged file) is said - its error and where it is -
+        until it can be read again. It is left as it is and nothing is written into it meanwhile; at start RADAR then
+        has nothing but its default settings and does not scan on them, later it goes on with what it read last."""
+        error, start = self.cfg.last_error, self.cfg.defaults_only
+        if (error, start) == self._settings_said:
+            return
+        was, self._settings_said = self._settings_said, (error, start)
+        if not error:
+            if self.alerts.resolve_system(SETTINGS_KEY) and was is not None:
+                self.on_alerts_changed()
+            if was is not None and was[1]:  # read at last after a start on the defaults: RADAR works with it now
+                log.info("The settings file can be read again: RADAR scans")
+                self.last_error = None
+                if not self.demo:
+                    self._background(self.settle_after_update, name="settle")
+                self.scan_now()
+            return
+        path = self.cfg.path
+        try:
+            saved = f" (saved {timefmt.stamp(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))})"
+        except OSError:
+            saved = ""
+        if start:
+            if was is None:  # (a start that cannot scan is said at every start, also when it was dismissed before)
+                self.alerts.resolve_system(SETTINGS_KEY)
+            self.last_error = "the settings file cannot be read"
+            summary = (f"{path}{saved} has an error: {error}. RADAR does not scan until it can be read - with the "
+                       "default settings it would know no break-glass accounts, offices or exceptions. The file is left "
+                       "as it is.")
+            recommendation = ("Correct the file and save it: RADAR reads it again by itself and scans. Or start with "
+                              "the default settings: the file is kept under another name in the same folder.")
+            choice = "Start with the default settings"
+        else:
+            summary = (f"{path}{saved} has an error: {error}. RADAR goes on with the settings it read before. Until "
+                       "the file can be read, nothing is written into it: what you change in RADAR's settings "
+                       "meanwhile is not saved.")
+            recommendation = ("Correct the file and save it: RADAR reads it again by itself. Or keep the settings in "
+                              "use: the file is kept under another name in the same folder, and they are written in "
+                              "its place.")
+            choice = "Keep the settings in use"
+        self._tell(SETTINGS_KEY, "RADAR's settings file cannot be read", summary, recommendation,
+                   [("Open the settings file", SETTINGS_FILE_LINK), (choice, SETTINGS_ASIDE_LINK)])
+        self._refresh_tray()
+
+    def set_settings_aside(self) -> None:
+        """Notice link: the settings file that cannot be read is kept under another name, and RADAR goes on with the
+        settings in use - at start its default settings - written in its place. Asks first."""
+        from tkinter import messagebox
+
+        if not self.cfg.last_error:
+            return
+        start = self.cfg.defaults_only
+        mine = tenant.known(self.cfg)  # (kept in radar.db too: the defaults go on with it)
+        if not messagebox.askyesno(
+                APP_DISPLAY_NAME,
+                "Start with the default settings?\n\nThe settings file is kept as it is, under another name in the "
+                "same folder. RADAR starts over with its default settings: the set-up asks again how RADAR signs in, "
+                "and break-glass accounts, offices and exceptions are empty until you enter them again. "
+                + (f"The alerts and the sign-in history stay, with the tenant they were read from ({mine}): a sign-in "
+                   "to another tenant reads nothing into them." if mine else
+                   "The alerts and the sign-in history stay; they belong to the tenant of the next sign-in.")
+                if start else
+                "Keep the settings in use?\n\nThe settings file is kept as it is, under another name in the same "
+                "folder, and the settings RADAR uses now are written in its place. What was changed in the file since "
+                "RADAR last read it is only in the kept copy.", parent=self.root):
+            return
+        try:
+            kept = self.cfg.set_aside()
+        except OSError as exc:
+            log.warning("The settings file could not be set aside: %s", exc)
+            messagebox.showwarning(APP_DISPLAY_NAME, f"The settings file could not be set aside: {exc}", parent=self.root)
+            return
+        log.info("The settings file that could not be read is kept as %s; RADAR goes on with %s", kept,
+                 "its default settings" if start else "the settings in use")
+        self._settings_checked()
+        if start and not self.demo and not self.setup_done:
+            self.show_setup()
 
     def open_log(self) -> None:
         subprocess.Popen(["notepad.exe", str(paths.log_file())])

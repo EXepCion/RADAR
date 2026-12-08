@@ -76,12 +76,17 @@ def test_config_keeps_user_values_and_adds_new_defaults(tmp_path):
     assert cfg.get("auth", "authority").startswith("https://login.microsoftonline.com/")  # a default that was added
 
 
-def test_invalid_config_is_backed_up(tmp_path):
+def test_invalid_config_is_left_as_it_is(tmp_path):
+    """A settings file that cannot be read is neither moved nor written over: the defaults are used in memory only
+    (and RADAR says so - test_fix_notices)."""
     path = tmp_path / "config.json"
     path.write_text("{not json", encoding="utf-8")
     cfg = ConfigManager(path)
-    assert cfg.get("general", "paused") is False
-    assert list(tmp_path.glob("config.invalid-*.json"))
+    assert cfg.get("general", "paused") is False                    # the defaults, in memory
+    assert cfg.last_error and cfg.defaults_only
+    cfg.set("general", "play_sound", value=False)
+    assert path.read_text(encoding="utf-8") == "{not json"           # nothing written into it
+    assert not list(tmp_path.glob("config.invalid-*.json"))
 
 
 class FakeGraph:

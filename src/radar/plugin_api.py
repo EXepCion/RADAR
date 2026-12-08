@@ -67,6 +67,29 @@ class Rule:
     default_enabled: bool = True
 
 
+@dataclass(frozen=True)
+class ProofKey:
+    """Something a finding saw that can show two findings belong together: recorded when the finding is made, kept
+    for good (see radar.ties). ``kind`` is one of KEY_KINDS."""
+
+    kind: str
+    value: str
+    at: datetime | None = None  # when the event that carried it happened (not when RADAR saw it)
+    #: the account's own - a place or device it used before, or one many accounts share (an office, a carrier):
+    #: such a key never ties two findings together
+    own: bool = False
+    source: str = ""            # one of KEY_SOURCES
+
+
+#: session: a sign-in session id - address: an IP address - device: a device id - credential: an application's key id -
+#: attacker: an address known as an attacker's - actor: the account (UPN, lower case) that did what the finding is
+#: about to somebody else
+KEY_KINDS = ("session", "address", "device", "credential", "attacker", "actor")
+#: sign-in / audit: read from that log entry itself - matched: taken from the account's sign-in at the audit entry's
+#: address around that time - registered: the device or credential this finding saw being added
+KEY_SOURCES = ("sign-in", "audit", "matched", "registered")
+
+
 @dataclass
 class Finding:
     """Something a plugin wants to tell the user about.
@@ -99,6 +122,8 @@ class Finding:
     #: did not hold when it was dismissed or snoozed brings it back. Not for sign-ins: the same activity goes on all
     #: day, and only a worse finding brings such an alert back.
     new_entries_reopen: bool = False
+    #: what the finding saw that can tie it to another one (see ProofKey)
+    keys: list[ProofKey] = field(default_factory=list)
 
 
 class PluginState:
@@ -178,6 +203,13 @@ class PluginContext:
     #: what keeps failing (a rule that failed in several scans in a row) and was left out: the scan is complete
     #: without it - one broken part does not hold the rest back - and the user is told
     failing: list[str] = field(default_factory=list)
+    #: the plugin does not keep up with reading (what it reads waits longer and longer to be read): plain sentences -
+    #: what is not read yet and since when, what it means, what to do ([]: it keeps up). Neither a failure nor an
+    #: incomplete scan: the scan is complete; the user is told once, until it keeps up again
+    behind: list[str] = field(default_factory=list)
+    #: the plugin has more to do right away (a backlog it works through in portions): run it again without waiting
+    #: for its interval
+    again: bool = False
     _after: list[Callable[[], None]] = field(default_factory=list, repr=False)
 
     def when_delivered(self, action: Callable[[], None]) -> None:

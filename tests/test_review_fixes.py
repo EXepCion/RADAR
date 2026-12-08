@@ -1,13 +1,10 @@
 """What a review of the enrolment, familiarity and device changes found missing - each as a test."""
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
-from radar import chains, linkify
-from radar.alerts import AlertCenter
-from radar.plugin_api import Finding, Severity
+from radar import chains
 from radar.plugins import directory_audit
 from radar.plugins.signin_threats import enrolment, netintel, rules
 from radar.plugins.signin_threats.rules import RuleContext
-from radar.store import Store
 
 from conftest import T0, make_signin
 
@@ -140,38 +137,7 @@ def test_the_first_devices_of_a_new_account_need_nobody_to_vouch(history):
     assert "Known device of the user (LT-1)" in said(rc, make_signin(60 * 24 * 2, **HOME, device_id="dev-first", device_name="LT-1"))
 
 
-# --------------------------------------------------- 3. a proven enrolment is no step of an attack
-NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
-USER = "anna@contoso.com"
-
-
-def step(key, rule, score, hours_ago, signal="", **fields):
-    sev = Severity.HIGH if score >= 70 else Severity.MEDIUM if score >= 45 else Severity.LOW if score >= 25 else Severity.INFO
-    return Finding(key=key, rule_id=rule, severity=sev, score=score, title=f"{rule} {USER}", signal=signal,
-                   occurred_at=NOW - timedelta(hours=hours_ago), fields={"User": USER, **fields}, subjects=[USER])
-
-
-def chain_for(*findings):
-    ac = AlertCenter(Store(":memory:"))
-    ac.ingest("x", list(findings))
-    return chains.chain_findings(ac.since(NOW - timedelta(days=30)), NOW)
-
-
-def test_the_registration_of_a_device_whose_enrolment_is_proven_is_no_step():
-    device = {linkify.DEVICE_ID_FIELD: DEVICE_ID}
-    guessing, policy = step("g", "distributed_attack", 50, 30), step("c", "conditional_access", 55, 4)
-    registered = step("d", "device_registration", 30, 5, "device_registered", **device)
-    proven = step("e", "device_enrolment", 0, 5, **device)
-    said = lambda *steps: [f.fields["Chain"] for f in chain_for(*steps)]  # noqa: E731
-    assert said(guessing, registered, policy) == ["Targeted -> Persistence -> Escalation"]   # not proven: a step
-    # proven: the guessing and the policy change are still a story - the device is no part of it
-    assert said(guessing, registered, policy, proven) == ["Targeted -> Escalation"]
-    assert said(guessing, registered, proven) == []
-    # another device registered in the same days is still a step
-    other = step("d2", "device_registration", 30, 6, "device_registered", **{linkify.DEVICE_ID_FIELD: "99999999-2222-4333-8444-555555555555"})
-    assert said(guessing, registered, other, policy, proven) == ["Targeted -> Persistence -> Escalation"]
-
-
+# (3. a proven enrolment is no step of an attack: its registered key is the organisation's own - test_proof_keys)
 # -------------------------------------- 4. a device registered from a known attacker address says so
 def test_a_registration_made_from_a_known_attacker_address_names_it():
     audit = {"id": "x1", "activityDisplayName": "Register device", "activityDateTime": "2026-11-18T09:07:15Z",

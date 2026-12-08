@@ -1,10 +1,9 @@
-"""An administrator doing their work is not an attack across accounts. What puts an account under suspicion is
-evidence that somebody else may be in it - not what it does with its rights. And a role alert says which role, on
-what, for whom."""
+"""An administrator doing their work is not an attack across accounts: a registered device that is the organisation's
+own is no way to stay in. And a role alert says which role, on what, for whom. (What follows on from what across
+accounts - an admin's batch of role work ties nothing: test_ties_scenarios.)"""
 import threading
 from datetime import datetime, timedelta, timezone
 
-from radar import chains, incidents, linkify
 from radar.alerts import AlertCenter
 from radar.config import ConfigManager
 from radar.plugin_api import Finding, Severity
@@ -44,68 +43,8 @@ def center(*findings, dismiss=()):
     return ac
 
 
-def spread(ac):
-    return chains.spread_findings(ac.since(NOW - timedelta(days=30)), NOW)
-
-
-# --------------------------------------------- A: an admin's own changes are no suspicion against the admin
-def test_an_admin_who_assigns_roles_two_days_running_is_not_under_suspicion():
-    """Yesterday a role assignment (Medium - it is one), today another, for Anna. Anna has a week-old device code
-    sign-in and a policy change. None of that makes the admin's account somebody else's."""
-    ac = center(admin_change("r1", "role_assignment", 45, 26), admin_change("r2", "role_assignment", 45, 2, to=[ANNA]),
-                signin_alert("dc", "device_code", 50, 30, ANNA), admin_change("ca", "conditional_access", 55, 20, who=ANNA),
-                signin_alert("reg", "sensitive_app", 45, 28, ADMIN))
-    assert spread(ac) == []
-    assert chains.connected_accounts(ac.since(NOW - timedelta(days=30)),
-                                     chains.links_by_subject(ac.since(NOW - timedelta(days=30)), NOW)) == []
-
-
-def test_an_admin_whose_sign_in_is_suspicious_and_who_then_acts_on_somebody_is(tmp_path):
-    ac = center(signin_alert("nc", "new_country", 60, 5, ADMIN), admin_change("r", "role_assignment", 55, 3, to=[ANNA]),
-                signin_alert("odd", "new_country", 50, 1, ANNA))
-    out = spread(ac)
-    assert len(out) == 1 and out[0].subjects == [ADMIN, ANNA]
-
-
-# ------------------------------------- B: what ties two accounts covers what follows it, not what was before
-def test_what_the_other_account_did_a_week_before_it_was_acted_on_is_no_part_of_the_story():
-    old = [signin_alert("old1", "new_country", 50, 24 * 8, ANNA), admin_change("old2", "conditional_access", 55, 24 * 8 - 2, who=ANNA)]
-    ac = center(*old, signin_alert("nc", "new_country", 60, 5, ADMIN), admin_change("r", "role_assignment", 55, 3, to=[ANNA]))
-    for f in spread(ac):
-        assert not {"old1", "old2"} & {row["_key"] for row in f.evidence}, f.evidence
-    # ... what Anna's account does afterwards is
-    ac = center(*old, signin_alert("nc", "new_country", 60, 5, ADMIN), admin_change("r", "mfa_exclusion_change", 55, 3, to=[ANNA]),
-                admin_change("after", "conditional_access", 55, 1, who=ANNA))
-    out = spread(ac)
-    assert len(out) == 1 and "after" in {row["_key"] for row in out[0].evidence}
-    assert not {"old1", "old2"} & {row["_key"] for row in out[0].evidence}
-
-
-# ------------------------------------------- D: an admin change does not make its receivers one incident
-def grouped(ac):
-    return incidents.group(ac.since(NOW - timedelta(days=30)), NOW)
-
-
-def test_a_role_change_for_five_people_does_not_pull_their_old_travel_alerts_into_one_incident():
-    people = [f"p{i}@contoso.com" for i in range(5)]
-    travel = [signin_alert(f"t{i}", "new_country_background", 25, 24 * 2 + i, p) for i, p in enumerate(people)]
-    ac = center(*travel, admin_change("r", "role_assignment", 45, 2, to=people), dismiss=[f"t{i}" for i in range(5)])
-    assert grouped(ac) == []                                    # one reminder about a role change: no incident
-    about, named = incidents.links(next(a for a in ac.since(NOW - timedelta(days=30)) if a.rule_id == "role_assignment"))
-    assert ("account", people[0]) in named and ("account", people[0]) not in about
-
-
-def test_it_does_join_what_is_open_or_serious_about_a_receiver():
-    ac = center(signin_alert("pw", "password_not_completed", 50, 6, ANNA), admin_change("r", "role_assignment", 55, 2, to=[ANNA]))
-    found = grouped(ac)
-    assert len(found) == 1 and found[0].own == 2                # somebody knows Anna's password, then she gets a role
-    ac = center(signin_alert("low", "new_country_background", 25, 6, ANNA), admin_change("r", "role_assignment", 55, 2, to=[ANNA]))
-    assert len(grouped(ac)) == 1                                # still open: it is looked at together
-    ac = center(signin_alert("low", "new_country_background", 25, 6, ANNA), admin_change("r", "role_assignment", 55, 2, to=[ANNA]),
-                dismiss=["low"])
-    assert grouped(ac) == []                                    # looked at, Low, dismissed: not reopened by a role
-
-
+# (A, B and D - an admin's own work is no suspicion, what ties two accounts covers what follows it, an admin change
+# does not tie its receivers together: test_ties_scenarios)
 # ---------------------------------- C: a registered device that is the organisation's own is no way to stay in
 HOME = dict(country="CA", city="Toronto", ip="198.51.100.10", asn=812)
 LAPTOP = dict(device_id="dev-laptop", device_name="LAPTOP-1", trust_type="Azure AD registered")
@@ -165,18 +104,6 @@ def test_a_windows_hello_key_is_settled_at_once(history):
     s = drs()
     out = settle(history, [s], {}, 3, [entry(0.2, "Add Windows Hello for Business credential")])
     assert out.hold == set() and out.matches[s.id].kind == registrations.HELLO and out.state == {}
-
-
-def test_the_audit_watchs_record_of_a_proven_device_is_no_step_either():
-    device = {linkify.DEVICE_ID_FIELD: DEVICE_ID}
-    guessing = signin_alert("g", "distributed_attack", 50, 30, ANNA)
-    registered = Finding(key="d", rule_id="device_registration", severity=Severity.LOW, score=30, title="x", signal="device_registered",
-                         occurred_at=NOW - timedelta(hours=5), fields={"User": ANNA, **device}, subjects=[ANNA])
-    policy = admin_change("c", "conditional_access", 55, 4, who=ANNA)
-    proven = signin_alert("s", "sensitive_app", 5, 5, ANNA, Enrolment="Windows Autopilot, profile Corporate laptops", **device)
-    chain = lambda *f: [x.fields["Chain"] for x in chains.chain_findings(center(*f).since(NOW - timedelta(days=30)), NOW)]  # noqa: E731
-    assert chain(guessing, registered, policy) == ["Targeted -> Persistence -> Escalation"]
-    assert chain(guessing, registered, policy, proven) == ["Targeted -> Escalation"]
 
 
 # ------------------------------------------------------------- E: a role alert says which role, on what

@@ -13,7 +13,7 @@ SUBJECT_FIELDS = ("User", "Account", "Invited by", "Initiated by", "Member", "Gu
 _EMAIL = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 ANY_ALERT = "*"
 NOT_A_PARTNER_RULES = {"mfa_exposure_report", "health"}
-SUMMARY_PLUGIN = "correlation"  # alerts that sum up other alerts (attack chains, see radar.chains)
+SUMMARY_PLUGIN = "correlation"  # alerts that sum up other alerts (the attack-chain alerts of earlier versions, see radar.chains)
 REPORT_SIGNAL = "report"        # a regular report: kept for RADAR > Reports, never a reminder
 
 

@@ -245,7 +245,8 @@ def test_every_change_the_user_made_is_judged_by_where_it_was_made(history):
                          change(300, "User registered security info (Authenticator app)")])
     f = rules.mfa_change(build(history, minutes=360))[0]
     assert f.severity >= Severity.MEDIUM                                         # was 25: judged by the passkey's laptop
-    assert f.fields["Change made from"].startswith("Toronto, CA (203.0.113.90")
+    # (the audit entries name no address here: the field says it is the nearest sign-in)
+    assert f.fields["Change made from"].startswith("nearest sign-in: Toronto, CA (203.0.113.90")
     assert factor(f, "Change made from", "Authenticator app")[0] > 0
 
 

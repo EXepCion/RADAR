@@ -1,14 +1,14 @@
-"""The alert store notes why an alert left the reminders: "Merged into" (another alert took its place), "Reassessed" (a
-chain that no longer holds), "Closed" (a Low alert RADAR closed after a while). When the alert is a reminder again -
+"""The alert store notes why an alert left the reminders: "Merged into" (another alert took its place), "Reassessed" (an
+attack chain of an earlier version that no longer held), "Closed" (a Low alert RADAR closed after a while). When the alert is a reminder again -
 it got worse, it crossed the threshold, a response did not end it, the user put it back - those notes are no longer
-true and go: an alert that still said "Merged into" would be left out of its incident although it is open. While it
+true and go: an alert that still said "Merged into" would be no step of a story (radar.ties) although it is open. While it
 stays out of the reminders, its note stays - also when a later scan updates it."""
 import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from radar import alerts, chains, incidents
+from radar import alerts, ties
 from radar.alerts import ACTIVE, DISMISSED, MUTED, AlertCenter
 from radar.plugin_api import Finding, Severity
 from radar.store import Store
@@ -52,7 +52,7 @@ def test_a_merged_alert_that_comes_back_on_its_own_no_longer_says_it_was_merged(
     one = by_key(ac)["one"]
     assert [a.key for a in popped] == ["one"] and one.status == ACTIVE
     assert "Merged into" not in one.fields and one.fields["Got in"] == "yes"
-    assert one.id in {a.id for inc in incidents.group(ac.since(NOW - timedelta(days=31)), NOW) for a in inc.alerts}
+    assert ties.is_step(one)                                        # a step of a story again
 
 
 def test_a_merged_alert_that_crosses_the_threshold_without_getting_worse_no_longer_says_it_either():
@@ -71,17 +71,6 @@ def test_a_low_alert_closed_by_radar_that_gets_worse_no_longer_says_it_was_close
     ac.ingest("signin_threats", [finding("low", 75, rule="new_country", days_ago=10)], now=NOW)
     low = by_key(ac)["low"]
     assert low.status == ACTIVE and "Closed" not in low.fields
-
-
-def test_a_chain_that_holds_again_no_longer_says_it_was_reassessed():
-    ac = AlertCenter(Store(":memory:"))
-    chain = finding("chain|anna", 60, rule="attack_chain", title=f"Possible attack chain: {ANNA}")
-    ac.ingest(chains.CHAIN_PLUGIN, [chain], now=NOW)
-    ac.settle_summaries(chains.CHAIN_PLUGIN, [], NOW - timedelta(days=30))     # its steps no longer add up
-    assert by_key(ac)["chain|anna"].status == MUTED and "Reassessed" in by_key(ac)["chain|anna"].fields
-    ac.ingest(chains.CHAIN_PLUGIN, [chain], now=NOW)                          # they do again
-    again = by_key(ac)["chain|anna"]
-    assert again.status == ACTIVE and "Reassessed" not in again.fields
 
 
 def test_a_closed_alert_a_response_did_not_end_comes_back_without_its_closing_note():

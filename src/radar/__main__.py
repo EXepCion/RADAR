@@ -56,7 +56,12 @@ def cmd_check_auth() -> int:
     from .auth import AuthManager, AuthRequiredError
     from .config import ConfigManager
 
-    auth = AuthManager(ConfigManager(paths.config_path()), paths.token_cache_path())
+    cfg = ConfigManager(paths.config_path())
+    if cfg.last_error:  # (on the default settings it would say that no sign-in identity was chosen)
+        print(f"The settings file cannot be read ({cfg.path}: {cfg.last_error}): the sign-in is not checked. Correct "
+              f"it first (RADAR > Settings > Advanced > Edit settings file).")
+        return 1
+    auth = AuthManager(cfg, paths.token_cache_path())
     if not auth.configured:
         print("It has not been chosen yet how RADAR signs in: start RADAR and use Settings > Account > Sign-in identity...")
         return 1
@@ -73,6 +78,11 @@ def cmd_scan_once(verbose: bool = False) -> int:
     from .app import App
 
     app = App(demo=True)
+    if app.cfg.defaults_only:  # (a scan on the default settings would say nothing about this installation)
+        print(f"The settings file cannot be read ({app.cfg.last_error}): nothing is scanned. Correct it first "
+              f"(RADAR > Settings > Advanced > Edit settings file).")
+        app.store.close()
+        return 1
     status = 0
     for rt in app.plugins.ordered():
         if not app.plugins.is_enabled(rt.plugin.id):
@@ -109,6 +119,10 @@ def cmd_rescore(hours: int) -> int:
     from .store import Store
 
     cfg = ConfigManager(paths.config_path())
+    if cfg.last_error:  # (judged with the default settings, the ratings would be wrong)
+        print(f"The settings file cannot be read ({cfg.path}: {cfg.last_error}): nothing is re-assessed. Correct it "
+              f"first (RADAR > Settings > Advanced > Edit settings file).")
+        return 1
     store = Store(paths.db_path())
     alerts = AlertCenter(store)
     pm = PluginManager(cfg, store, graph_factory=lambda: None, user_dir=paths.user_plugin_dir(),

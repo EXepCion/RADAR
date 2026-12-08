@@ -353,9 +353,9 @@ def _sessions(rc: RuleContext, hours: float) -> list[SessionAbuse]:
     for f in found:
         kind = ("Session theft" if f.rule_id == "session_theft" else
                 "AiTM proxy" if f.key.startswith("aitm|") else "Session replay")
-        where = f.fields.get("Judged side") or f.fields.get("Replayed from") or f.fields.get("IP", "")
+        where = f.fields.get("Judged side") or f.fields.get("Replayed from") or f.fields.get("IP address", "")
         m = _PAREN_IP.search(where)
-        ip = m.group(1) if m else f.fields.get("IP", "")
+        ip = m.group(1) if m else f.fields.get("IP address", "")
         sid = f.fields.get("Session ID", "")
         times = [datetime.fromisoformat(e["_created"]) for e in f.evidence if e.get("_created") and e.get("IP address") == ip]
         last = max(times) if times else _last_time(f)

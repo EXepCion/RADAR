@@ -1,7 +1,7 @@
 """'Ongoing attacks' page: what is being tried against the accounts right now, from the sign-in history - whatever
 was dismissed among the reminders.
 
-Laid out like the Incidents page, for the same questions in the same order:
+Laid out to answer these questions, in this order:
 
 * What kind, and how much?   The filter under the title: the four kinds of attack with their counts, the most
                              dangerous first (a password that is known, a stolen session, guessing, the addresses

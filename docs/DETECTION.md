@@ -20,10 +20,10 @@ them into a local history and runs these rules:
 | Known attacker address reused | An address another finding proved to be an attacker's (see below) is used on other accounts, or somebody signs in from it afterwards. Sign-ins from a device the account already used are left out. | 45, +20 password right, +35 successful sign-in |
 | Correct password, MFA not completed | password accepted, then MFA/CA stopped the sign-in and the user never finished it, from a network/country unusual for the user (settled for 15 min). That the password was right is taken from the result (the results that only come after the password) **or from the entry's own steps**: a "Password" step that succeeded, whatever the result is called (a device was required, an app was not allowed ...) | scored |
 | Sign-in from unfamiliar surroundings | a sign-in by hand, authenticated then and there (not carried by an earlier session), from an address and device the account never used - in a country it is known in (a new country is the next rule's alert). The account's own address is one it used more than 12 hours before (an IPv4 address by its /24, IPv6 by its /64) or one a device of its own signs in from within 2 hours; a network (provider) it uses or its kind of client (OS + browser) passes nothing over - a residential proxy can be had with the person's own provider, and a phishing proxy passes the person's browser string on. The known client takes 5 off, and so does the provider (its habitual network, -5 instead of -15: nothing ties the address to the account), and an approval on the person's usual Authenticator takes nothing off - a new address from the home provider on the private laptop is Low, as a phishing proxy rented with that provider is: nothing tells the two apart. What a phishing proxy on a household address in the victim's own country looks like; also a person on a new private device somewhere new, so it is rated by the usual evidence. Accounts with less than `min_history_days` (7) of history are left out. Settings: `unfamiliar_signin` | base 30, scored |
-| Admin role activations (PIM) | an eligible admin role is switched on (`Add member to role completed (PIM activation)`). Each activation is judged by itself. When the audit entry names the address, that address is judged: by the account's sign-ins from it in the `minutes_before` (90) before, or - when none is on record after `wait_minutes` (60) - by the address itself; what else the account did meanwhile (its laptop refreshing at home) says nothing about it. For a client on IPv6 Entra names one of Microsoft's IPv4 addresses: with no sign-in from it and the account on IPv6 at the time, its IPv6 sign-ins are judged; without an address, all its sign-ins of the time. Only from outside the account's surroundings (no office, no managed or known device, no address of its own - its network alone does not count) it is an alert; otherwise it is recorded quietly (15) and counts only as a step of an attack chain that other findings already make. Settings: `role_activation` | base 45, scored |
+| Admin role activations (PIM) | an eligible admin role is switched on (`Add member to role completed (PIM activation)`). Each activation is judged by itself. When the audit entry names the address, that address is judged: by the account's sign-ins from it in the `minutes_before` (90) before, or - when none is on record after `wait_minutes` (60) - by the address itself; what else the account did meanwhile (its laptop refreshing at home) says nothing about it. For a client on IPv6 Entra names one of Microsoft's IPv4 addresses: with no sign-in from it and the account on IPv6 at the time, its IPv6 sign-ins are judged; without an address, all its sign-ins of the time. Only from outside the account's surroundings (no office, no managed or known device, no address of its own - its network alone does not count) it is an alert; otherwise it is recorded quietly (15): no alert on its own - it comes up only when it follows on from an earlier step of at least Medium (see *What follows on from what*). Settings: `role_activation` | base 45, scored |
 | Session token theft | the same session used from another country **and** another device (AiTM / cookie theft) - two sides without a device id count as two devices (a cookie stolen from an unmanaged computer is replayed on another); the side nothing ties to the account is judged. The same platform on both sides (-25, and -20 when the requests interleave within 10 min) and a journey that is possible (-30) are one device on two network paths only when something ties the judged side to the account: a device of its own or a company device, a device-bound token, an address it used more than 12 hours before (IPv4 by its /24, IPv6 by its /64), or a device of its own signing in from that address's /24 within 2 hours. Without that the platform is not counted (it is read from the browser string a stolen cookie is replayed with), use far apart counts as simultaneous (+15), and the journey takes 15 off when the side has a device id or a network the account uses, nothing otherwise. Sign-ins of Microsoft back-end services acting for the user (Microsoft-owned app + server credential + no user agent, e.g. "Olympus", the Office policy service) never count as the second device: they log whichever network path the device used (eSIM breakout, roaming, VPN) and often lack a device id. One alert per session and day: a session can live for weeks, and each day it is used from two places is a finding of that day | scored |
 | AiTM phishing / session replay | (1) a **fresh** MFA (not "previously satisfied") completed through a hosting/datacenter network without device identity - phishing proxies must do the MFA themselves. The user's habitual network is passed over only at an address something ties to the account (one it used more than 12 hours before, IPv4 by its /24, IPv6 by its /64, or one a device of its own signs in from within 2 hours): a server can be rented with the provider the person's own VPN runs at, so a new address there is judged like any other, the network and the VPN habit taking 5 off each instead of 15 and 10 (a VPN user's fresh MFA on a new exit of that provider, without device identity, usually comes out Medium as well: nothing tells it from a rented server). In a big cloud (Amazon, Google, Oracle ...) only in a browser, not on Microsoft's own network (AS8075), on no machine of the account's there, on a network the account does not use and fewer than 3 colleagues sign in from (people work in clouds too); (2) the session of a fresh MFA sign-in used from another network within 3 h in the same country (also when neither side has a device id; pairs in two countries are session theft's). Both usual networks of the user (Wi-Fi/mobile switch: -30) only when the side that used the session afterwards is the account's own (a device of its own, an address it used before, an office) - a replay through a proxy rented with the person's own provider has both networks familiar too; alternating use (-15) only when the side that used the session on the other network is the account's own as well, and the return to the MFA's network is the account's own or carries a device id - in a replay the proxy or the person keeps using the session as well, and when a thief uses a cookie an infostealer took from the person's browser, the person works on at home: that return says nothing about who used the session elsewhere. Otherwise both are named with 0 | base 35 / 40, scored |
-| MFA changes + new device | MFA method registered/deleted, MFA reset or TAP by an admin, password reset (directory audit, `Authentication Methods` + SSPR). Judged by **where** the user made the change (his sign-in at that moment - the audit IP is a Microsoft gateway for IPv6; of several changes within 24 h each is judged and the worst place counts, named with its change) and **what signed in afterwards** from a device/network not used before (baseline ends 12 h before the change). Admin resets/TAPs weigh more (social-engineered help desk). Guests skipped; new accounts (< 7 days old when the change was made - also when it is read days later) -20 | 10–30 by change, scored |
+| MFA changes + new device | MFA method registered/deleted, MFA reset or TAP by an admin, password reset (directory audit, `Authentication Methods` + SSPR). Judged by **where** the user made the change: the address the audit entry names. His sign-in from that address (in the hour before up to 5 minutes after the change) is judged, not his nearest one - a laptop at home refreshing its tokens says nothing about a change made elsewhere. With no sign-in from there (for a client on IPv6 Entra names one of Microsoft's own addresses) his nearest sign-in is judged, and the alert says so: *Change made from 203.0.113.7 (by the audit log); nearest sign-in: ...*; with no sign-in at all only the address is named. Of several changes within 24 h each is judged and the worst place counts, named with its change. Also judged: **what signed in afterwards** from a device/network not used before (baseline ends 12 h before the change). Admin resets/TAPs weigh more (social-engineered help desk). Guests skipped; new accounts (< 7 days old when the change was made - also when it is read days later) -20 | 10–30 by change, scored |
 | Impossible travel | consecutive successful interactive sign-ins ≥ 500 km apart at ≥ 900 km/h | scored |
 | New country | success from a country not in the user's baseline (or not in `allowed_countries`) | scored |
 | Background activity from a new country | background sign-ins (none by hand) from a country the account was not seen in (in the 30 days before the first of them - also when they are read days later). When the person also signs in by hand from there about then (up to an hour after the first of them), that is the *New country* alert and no second one is raised - but only where that rule reports the sign-in: with too few sign-ins by hand known of the account for it, or with it switched off, the alert is raised here. A sign-in by hand there on an office network means the person is there: no alert. A sign-in by hand there days later (read with it after days with the PC off) does not take its alert away. With `new_country.include_non_interactive` the *New country* rule judges background sign-ins itself, and the alert is its. On a device the person has long used AND a network they use anyway it is only logged (their phone or laptop, wherever the address is counted to). So it is when that device is nowhere else at the same time: it travelled with its owner. The same device in two countries at once - at home at or after its first sign-in abroad, or so shortly before that no journey covers the distance (`impossible_travel.max_speed_kmh`) - stays an alert and says where else it was: a device is in one place, its sign-in token need not be (or it is a VPN, or a carrier's address counted to another country). A device that was logged as travelled is watched for `watch_hours` (48) from its first activity abroad: when it signs in at home again within that time and sooner than any journey allows, the finding is raised after all - also when the scan reads it days later (RADAR was off), and also when its last hours abroad are read in the same scan; a sign-in by hand abroad hands it to the *New country* alert as above only up to an hour after the sign-in at home; networks that hide where someone is (VPN, hosting) count as for any sign-in. An application that is not Microsoft's own and signs in for at least `app_server_min_accounts` (3) accounts from one cloud / hosting network (counted from 30 days before the sign-in) is that application's own server (a connector, an assistant, a sync service), not a device abroad: logged only | scored, otherwise never below Low |
@@ -32,8 +32,8 @@ them into a local history and runs these rules:
 | Legacy authentication | successful IMAP/POP/SMTP AUTH/EAS/… sign-in | scored, never below Low |
 | Pinned accounts | an account in `pinned_accounts.accounts` signs in successfully from any other IP | 85 |
 | Device code / ROPC sign-ins | completed device-code or ROPC (password-only) authentication. Base 55 for device code and 65 for ROPC (the flow is counted once). For ROPC of an admin account that needs no MFA the office network takes off only 10 instead of 30 (the password sits in a script), so it stays High there too. A device-code sign-in is one event, judged here once: its record names the device that **approved** the code but carries the address of the machine that **asked** for it, and so do the tokens that machine was given (the same application at the same address, after the sign-in). Neither is session theft, session replay or a place where the person was (see *A machine's place* below); the same tokens used at any other address are judged like any other sign-in. When the approving device was in use on another network or in another country than that address within 30 minutes before or after the sign-in, the code was asked for somewhere else: that device's identity, management and sign-in token and the MFA done on it are not counted for the machine that asked, +15 instead - so a phished code (approved by the victim at home, asked for from the attacker's network) comes out High, also for an account without any role. For an account on `device_code.allowed_users`, or with this rule switched off, nothing is passed over: the other rules judge these sign-ins like any other | scored, never below Low |
-| Admin tools & device registration | first use of Azure CLI / PowerShell / Graph tools, or a device registration. What a sign-in to the registration service was is told by the audit log (the entry of the same account within minutes): a registration names the device it produced (a link to the device in Entra) - a Windows Hello key set up on a device that exists is no device registration and is left to the MFA-change rule. The sign-in waits up to 30 minutes (`device_enrolment.wait_minutes`) for the audit entry and for the directory's word on the device: one that is managed and came through the organisation's own programme (registered for Windows Autopilot, Apple's automated enrolment) is a company device being set up - logged with that programme named, and no persistence step of a chain (neither is the audit watch's record of the same device). Without that proof it is judged as before. One alert per account and day: it names every device that day's registrations are known to have registered (its own first) - a later registration whose device nobody knows does not make it forget the device, its id and its programme an earlier scan named. What a scan settled about each such sign-in (the device, a Windows Hello key, or that the audit log said nothing - and the new device seen signing in right after it, a background sign-in kept only for hours) is kept for 30 days: the run of the rules after an update, which asks no audit log, judges with that, never with less; a registration whose outcome it does not know (read by a version before this was kept) it leaves as the scan left it, and one still waiting for its audit entry it does not judge at all, as a scan does not | scored |
-| Corporate device enrolments (record only) | While a company device is enrolled, the account signs in to the enrolment service before the device has an identity: with Apple's automated enrolment from the service's own address in a cloud (another country, no device, password only), with Windows Autopilot from wherever the new computer is unpacked. That it is an enrolment cannot be read from the sign-in - the address may lie in ranges anybody can rent - but from the result: within 30 minutes the account registers a device that the directory knows as **managed** and as coming from an enrolment only the organisation's own devices can go through (Apple: `enrollmentType` contains `DEP`, the serial number is assigned to the organisation; Windows Autopilot: the device carries a `[ZTDID]` physical id, its hardware was registered for the organisation). Such a sign-in to the enrolment service is held back until that shows; then it and the account's other sign-ins from that address in those minutes become one record and are not judged as the user's own (no new country, no risky sign-in, no impossible travel measured against them, no "new IP shared by several accounts", no attacker address remembered, no chain step - the registration of that device recorded by the audit watch is none either) and what they brought is not learned as the user's habit: the service's country, network and address stay as new for the account as they were. Without the proof they are judged like any other sign-in, at most 30 minutes later; the address itself excuses nothing. Settings: `device_enrolment` (`corporate_types`, `wait_minutes`). | record |
+| Admin tools & device registration | first use of Azure CLI / PowerShell / Graph tools, or a device registration. What a sign-in to the registration service was is told by the audit log (the entry of the same account within minutes): a registration names the device it produced (a link to the device in Entra) - a Windows Hello key set up on a device that exists is no device registration and is left to the MFA-change rule. The sign-in waits up to 30 minutes (`device_enrolment.wait_minutes`) for the audit entry and for the directory's word on the device: one that is managed and came through the organisation's own programme (registered for Windows Autopilot, Apple's automated enrolment) is a company device being set up - logged with that programme named; the device counts as the organisation's own, and nothing follows on from its registration through it (see *What follows on from what*). Without that proof it is judged as before. One alert per account and day: it names every device that day's registrations are known to have registered (its own first) - a later registration whose device nobody knows does not make it forget the device, its id and its programme an earlier scan named. What a scan settled about each such sign-in (the device, a Windows Hello key, or that the audit log said nothing - and the new device seen signing in right after it, a background sign-in kept only for hours) is kept for 30 days: the run of the rules after an update, which asks no audit log, judges with that, never with less; a registration whose outcome it does not know (read by a version before this was kept) it leaves as the scan left it, and one still waiting for its audit entry it does not judge at all, as a scan does not | scored |
+| Corporate device enrolments (record only) | While a company device is enrolled, the account signs in to the enrolment service before the device has an identity: with Apple's automated enrolment from the service's own address in a cloud (another country, no device, password only), with Windows Autopilot from wherever the new computer is unpacked. That it is an enrolment cannot be read from the sign-in - the address may lie in ranges anybody can rent - but from the result: within 30 minutes the account registers a device that the directory knows as **managed** and as coming from an enrolment only the organisation's own devices can go through (Apple: `enrollmentType` contains `DEP`, the serial number is assigned to the organisation; Windows Autopilot: the device carries a `[ZTDID]` physical id, its hardware was registered for the organisation). Such a sign-in to the enrolment service is held back until that shows; then it and the account's other sign-ins from that address in those minutes become one record and are not judged as the user's own (no new country, no risky sign-in, no impossible travel measured against them, no "new IP shared by several accounts", no attacker address remembered, nothing recorded of them that could tie them to another alert) and what they brought is not learned as the user's habit: the service's country, network and address stay as new for the account as they were. Without the proof they are judged like any other sign-in, at most 30 minutes later; the address itself excuses nothing. Settings: `device_enrolment` (`corporate_types`, `wait_minutes`). | record |
 | App sign-ins (service principals) | apps signing in with their own secret/certificate (~12,000/day), judged against a per-app baseline (countries, /24 network ranges, credential key ids; 3 days learning; raw rows not stored): new country -> Medium, first use of a credential -> Low, new range in a known country -> logged, >= 50 credential failures a week -> Low "credential failing" (Medium if from networks outside the app's baseline = someone trying its secrets). A credential that keeps failing the same way is one alert for as long as it does: dismissed once it stays dismissed, and returns when it fails differently or starts again after a week without | 10-70 |
 
 Every scored rule also uses: **MFA registration** (account sync reads the registration report; an enabled member
@@ -52,7 +52,7 @@ permission), and every **enforced Conditional Access MFA policy for all users wi
 | Excluded from MFA (password-only) | +15 on every finding, no "habitual VPN"/travel excuses - and no discount for a network the account uses (habitual or usual): the password alone signs it in, and whoever has it can take an address on the same cloud, VPN or home provider; the line says so with 0 points. And the **strict rule** below |
 | Admin (active or PIM-activated role) | +10, highly privileged roles (Global/Privileged Role/Security/CA Admin, sync accounts …) +20 |
 | Disabled | a successful sign-in while the account was disabled is **High**; attempts are annotated. The copy of the accounts can be up to `account_sync_hours` (12) old, so whether an account was disabled at the moment of a sign-in is worked out in one way: from the state the copy was read in, through the "Account enabled" / "Account disabled" the audit watch logged since, oldest first, to what Entra said when it was asked again. So an account disabled after the copy was read counts too, and one enabled again and then disabled again. Within 10 minutes of such a change the account counts as enabled (the two logs do not agree to the minute: a sign-in just before "enabled" came after it, one just after "disabled" is a race). Before RADAR says "disabled" it asks Entra about that account (only accounts that would be accused and not answered for since, at most 20 a scan, one request each; after one request Entra does not answer, none more in that scan). Entra says enabled and no "Account enabled" is on file yet (the audit log comes minutes to an hour late; or the audit watch is off): nobody knows since when, so nothing is said - those sign-ins wait, and once the event is there the next scan says what signed in while the account was still disabled. Entra cannot be asked (throttled, no network): the copy and the audit watch's events decide. What is learned (also a new name) is kept until the next full read |
-| Break-glass (`breakglass_groups` and/or `breakglass_accounts` patterns) | +20 on every finding, whether the group or a name pattern says it (also for an account the copy of the accounts does not know yet). Any successful sign-in is **High** - also from the office, on a managed device, with strong MFA: a line says it is rated at least High (background sessions included, one reminder per week); failed attempts raise an alert too |
+| Break-glass (`breakglass_groups` and/or `breakglass_accounts` patterns) | +20 on every finding, whether the group or a name pattern says it (also for an account the copy of the accounts does not know yet). A group that cannot be read is read again at the next scan - only the group, not all accounts. The reminder about what scans go on without names it from the second scan in a row on, and at once when the group does not exist (a wrong id or a deleted group). Any successful sign-in is **High** - also from the office, on a managed device, with strong MFA: a line says it is rated at least High (background sessions included, one reminder per week); failed attempts raise an alert too |
 
 **MFA-excluded accounts (strict)** learn each account's 30-day pattern (IPs, networks, apps, protocols,
 countries). A successful sign-in outside it is an alert, rated by how far it strays: base 35, +15 for the
@@ -73,9 +73,9 @@ what the later finding saw to its evidence. A later finding as high or higher is
 its own fields only: a line of the earlier one it no longer carries goes (a spray that got in no longer says it was the
 person's own wrong password). What RADAR wrote into the alert itself stays - the response on record, what it is
 correlated with, a note, why it came back, was merged or closed - and so do the known attacker addresses its evidence
-was seen with. Why it left the reminders (merged into another alert, a chain reassessed, a Low alert closed by RADAR)
-stays only while it is out of them: an alert that is a reminder again - it got worse or crossed the threshold, a
-response did not end it, it was put back - no longer says so. Where a rule never rates lower than a minimum (risky
+was seen with. Why it left the reminders (merged into another alert, a Low alert or an attack-chain alert of an
+earlier version closed by RADAR) stays only while it is out of them: an alert that is a reminder again - it got worse
+or crossed the threshold, a new tie raised it, a response did not end it, it was put back - no longer says so. Where a rule never rates lower than a minimum (risky
 sign-ins, device code / ROPC, legacy authentication, background activity abroad on an unknown device, a break-glass
 account signing in) and the
 reasons add up to less, a line says so and why. Nothing is counted twice: where the base of an assessment already
@@ -175,13 +175,14 @@ what a click will do):
 | In the text | Click | Right-click adds |
 |---|---|---|
 | user / guest address, User ID | user in Entra | sign-in logs, authentication methods, audit logs of the user |
-| app name, app id (Initiated by, App, Application, Targeted apps) | enterprise app in Entra | its permissions; certificates & secrets and owners (apps registered in this tenant) |
+| app name, app id (Initiated by, App, Application, Targeted apps) | enterprise app in Entra - the one the alert is about, by its id; when only a name is known and several applications carry it, the link says so | its permissions; certificates & secrets and owners (apps registered in this tenant) |
 | group, CA policy, device, role | the object in Entra / role description (Microsoft Learn) | group members, Roles and administrators |
 | Graph permission | what it allows (Microsoft Learn) | |
 | IP address, AS number | AbuseIPDB / ipinfo.io | the other one |
+| a web address in a log value (user agent, reply address, an audit value) | copies it - it is never opened: anyone can put an address there | |
 | tenant id | which organisation it is (shown in the window) | cross-tenant access settings |
 | Sign-in ID / Audit ID / Correlation ID | the original log entry **in the app** | |
-| alert title (attack-chain step, Correlated with, Related signals) | that alert | |
+| alert title (a step of the story on top of the details, Correlated with, Related signals), the time of an earlier alert (*Earlier:*) | that alert | |
 | session / request / token ids | copy | |
 
 Names and addresses are looked up in Entra (read-only Graph, cached) to find the object id the portal link needs;
@@ -192,7 +193,8 @@ Double-click an evidence row (or the button above the table) to open what it ref
 record** (basic info, location/ASN, device, authentication steps, Conditional Access - double-click a policy to open
 it - risk, raw JSON), the **audit entries of the operation** (every entry with the same correlation id: activity,
 who - user or app, app-only note -, each target with all changed properties old -> new decoded from JSON, additional
-details such as the User-Agent), the referenced **alert** (attack chains) or the **account** (MFA exposure report).
+details such as the User-Agent), the referenced **alert** (the steps an attack-chain alert of an earlier version
+lists) or the **account** (MFA exposure report).
 Right-click a row for the same plus copy cell / row. The *Ongoing attacks* window works the same way (right-click,
 full row below the table, double-click an IP for its reputation).
 All tables sort by clicking a column header (again = reverse). The Entra portal has no deep link to a single log
@@ -218,7 +220,9 @@ Noise controls (in `config.json → plugins.signin_threats.settings`):
 First run: imports a 30-day interactive baseline (Entra's full retention) and evaluates the last 24 h (≈ 4 minutes). Raising `baseline_days` later fetches the missing older days once.
 After a time in which RADAR was not running, the non-interactive sign-ins of the last
 `non_interactive_max_catchup_hours` (6) are read at once and those before in the following scans, newest first
-(`backlog_pages_per_run` pages of 1000 per scan, up to `non_interactive_backlog_days` = 7 back; 0 = skipped).
+(`backlog_pages_per_run` pages of 1000 per scan, up to `non_interactive_backlog_days` = 7 back; 0 = skipped). Sign-ins made by hand are always read
+afterwards, as far back as they are kept (`retention_days`, at most Entra's 30 days), and what a scan's own
+reading left unread within the catch-up hours is read whatever that setting says.
 The same goes for more sign-ins than one scan reads (`max_pages_per_run`, 400 pages of 1000; for the applications'
 own sign-ins 200): Microsoft lists the newest first, so what the page limit left unread lies before the oldest
 sign-in read - it is owed and read by the following scans in the same way, interactive, background and application
@@ -275,10 +279,60 @@ cleared meanwhile, however old a background record is. A scan that is stopped (R
 crashes or fails - also in the middle of reading - therefore leaves nothing behind: the next scan reads from the
 same place and judges what waits. It never gives up: a rule that fails keeps the scan open (its sign-ins are
 judged again by the next scan), and after two scans in a row that did not finish, or a rule that failed, a reminder
-says so until it works again. A rule that fails in three scans in a row stops holding the scan back: from then on
+says so until it works again. That goes for every reason a scan does not finish: a fault, Microsoft Graph
+refusing (too many requests, a server error), findings that cannot be stored. "Not everything could be judged",
+"scans go on without ..." (what keeps failing: a check, a break-glass group, the Conditional Access policies, a
+group they exclude) and "the last scans did not finish" are reminders of their own. One you dismissed comes back
+only when something new is in it. With reminders open, the tray adds "the last scans failed" after two in a row. A rule that fails in three scans in a row stops holding the scan back: from then on
 the scan is complete without it - what it reads is judged by all the other rules, and not by that one afterwards -
 while the rule is still tried with every scan and one reminder names the check that keeps failing until it works
-again. The audit watch stores nothing itself: it reads the same entries again, and its findings have fixed keys,
+again.
+
+*No check holds a scan up.* Each check has `rule_timeout_seconds` (60; 0 = no limit) for what a scan gives it to
+judge. One that is not done by then is stopped where it next asks the sign-in history, what it had found so far
+is dropped (it is not all it would have found), and the scan goes on with the next check. The first time, the scan
+stays open: the next scan judges the same sign-ins again. When the check runs out of time a second scan in a row,
+the scan is complete without it - those sign-ins are not judged by that check, the next ones are - and the
+reminder names the check, its limit, how many sign-ins it had and where it was (for example `the check 'New
+country' (did not finish within 60 s on 41,200 sign-ins; it was at new_country, rules.py:1681)`). The log has a
+line for every scan whose checks took a second or more: the total and the three slowest. What is done with the
+findings after the checks - remembering the attacker addresses they prove, noting what each alert saw - has the same time and is treated the same way (and when checks run out of time in turn, the second such scan is
+complete without whatever runs out of time in it): the first time the scan stays open and the findings whose notes are missing
+wait for the next scan; given up, such an alert carries a mark that where it came from is not known. A scan that
+stays open reads no application sign-ins; the next one does.
+
+*A backlog is judged in portions.* A scan judges at most `judge_per_scan` (50,000; 0 = all at once) of the
+sign-ins that wait, the oldest first, stores what it found and is followed at once by the next scan, until nothing
+waits. The background sign-ins the waiting ones are to be judged with are kept until then
+(`non_interactive_retention_hours` counts back from the oldest sign-in that still waits for a later scan).
+
+*A scan that runs long is said.* When a scan has been running for `general.scan_warn_minutes` (30; 0 = never), a
+reminder says since when, what it is doing right now (reading from Microsoft, judging sign-ins ... and where in
+the code), that nothing is lost and that RADAR cannot stop a scan from outside; the log has the whole place. The
+reminder goes when the scan ends. From two minutes on the tray says since when RADAR is scanning.
+
+*Reading from Microsoft has its time too.* A scan that has read before reads the range since then in
+`download_streams` (3; 1 to 4, 1 = one request after the other as before) equal time slices at once; when Microsoft
+answers "too many requests", the rest of that scan's reading goes on one at a time. All reading of sign-ins in a
+scan - every kind, then what is owed from before - has `download_seconds_per_scan` (240; 0 = no limit): when they
+are used up no further page is asked for, and what was not read is owed and read by the scans after it, the newest
+first, like what a page limit leaves. The first scan of all (the baseline) is neither sliced nor cut. When
+sign-ins are still owed `behind_warn_hours` (6; 0 = never) after that was first noted, one reminder ("reading is
+behind") says which sign-ins from when to when are not read yet and since when; it goes when everything is read.
+What is owed and by now lies further back than RADAR reads (`retention_days`; for background and application
+sign-ins `non_interactive_backlog_days`) is given up: the reminder says at once which sign-ins from when to when
+were not read and will not be.
+The log says how long a scan read whenever that was 30 s or more, or was cut.
+
+*Sized for ten times the tenant it was built on - what is measured and what is worked out.* The checks are
+measured on a made-up tenant of 3,000 accounts with 15,000 sign-ins by hand and 450,000 background sign-ins a day
+(`tests/bench_scale.py`): those of a normal scan take about 18 s together, those of a portion of 50,000 about
+18 s, those of the first scan after three days off about 46 s; no single check comes near its 60 s. Reading from
+Microsoft cannot be tried at that size: its speed is measured on a real tenant (one request after the other 120 to
+180 sign-ins a second, three slices at once 320 to 420, six are answered with "too many requests"), and from that
+a normal scan of such a tenant - about 40,000 background sign-ins - reads for about two minutes of its ten.
+
+The audit watch stores nothing itself: it reads the same entries again, and its findings have fixed keys,
 so nothing is doubled. What the user decides during a scan stands: a dismissal or snooze made while a scan is
 storing its findings is not undone by that scan, even when its finding is worse; a later scan that finds the alert
 worse still brings it back.
@@ -296,9 +350,10 @@ Azure root (High), and optionally admin password/MFA resets. A Conditional Acces
 edit, unless the policy before and after it (both in the entry) show protection switched off: enforced -> disabled
 or report-only +25, a new exclusion (users, groups, roles, applications, locations) +10, MFA / block / compliant or
 hybrid-joined device / an authentication strength no longer required, or "all controls" turned into "any one" +20;
-the factor says which. Device registrations (silent links for attack chains: the device with its id - a link to it
-in Entra -, its kind and the address it was registered from) and session revocations (remediation context: a chain
-followed by a revocation is marked "handled?") are recorded.
+the factor says which. Device registrations (records that come up only when they follow on from an earlier step,
+see *What follows on from what*: the device with its id - a link to it in Entra -, its kind and the address it was
+registered from) and session revocations (responses, see *Responses lower the risk* below; the details of an alert
+name them under *Since then*) are recorded.
 
 *A dismissed audit alert and the next decision.* An audit alert sums up one actor's changes of a day (or week): a
 dismissed or snoozed one comes back - marked new, with *Came back for* naming the entries - when an entry arrives
@@ -312,7 +367,7 @@ when the bookmark moves on.
 *Who a finding is about.* A finding of the audit watch names everybody it concerns: the one who made the change
 (an application is named as one, also when it is the actor), the accounts it was done to (*Done to*: who got the
 role, was made an owner, had their MFA reset) and, for roles, owners and credentials, the application it was done
-to. That is what attack chains, incidents and "Don't remind again" go by. *From where.* When the one who made a
+to. That is what the ties between alerts, the *repeated* line and "Don't remind again" go by. An application is told apart by its id where the alert names it (the application of a consent or of an app sign-in alert): another application with the same name is another application. One switched off by its name in an earlier version is held, the first time it would keep quiet an alert that names an application's id, to the one application of that name in the directory. If the directory holds several of that name, it no longer keeps quiet any alert that names an id: such an alert comes up once and can be switched off by its id. If the directory cannot be asked, it works by the name as before and is asked again with the next scan. Ties between alerts go by the application's id too. *From where.* When the one who made a
 change acted from an address the sign-in checks know as an attacker's (within a day), the finding names it
 (*Known attacker address*) and gets +30 - and belongs to everything else about that address. A context signal (a
 device registered - also by the address it was registered from -, a guest invited) only names it: it stays a signal,
@@ -329,36 +384,175 @@ and the address is what ties it to the rest.
 | Outside organisations given admin access (`partner_access`) | a partner given delegated administration 70; an outside organisation made a service provider that can be given admin roles 50, +25 when a highly privileged role is among them. Microsoft Support during a support case is recorded with the case, not here | 50-75 |
 | Many objects deleted at once (`mass_deletion`, per actor and day) | accounts (from 5), groups (from 10) or applications (from 5) deleted by one actor in a day 50, three times that 70; +10 deleted for good, +10 several kinds; -30 known automation. An application and its enterprise application count once. The day's deletions add up over all scans of the day (each entry once). The counts are the setting `mass_deletion` (0 = not watched) | 20-90 |
 
-Your automation (`automation_initiators`) gets -30 here as everywhere. In attack chains the first three are
-escalation (stage 5), the last one persistence (stage 4).
+Your automation (`automation_initiators`) gets -30 here as everywhere. How far along an attack they are (see *What
+follows on from what*): the rare changes of the tenant itself are a way to stay (stage 4), the others more power
+(stage 5).
 
-**Attack chains** (`radar/chains.py`, after every scan, `general.attack_chains`). Each alert - also dismissed
-ones, silent signals and "logged only" findings - is a possible step of an account takeover: 1 targeted (password
-guessing, attack tools) -> 2 password known (MFA stopped it, MFA denials) -> 3 suspicious access (risky sign-in,
-new country, session theft, device code ...) -> 4 persistence (MFA method change, consent, app credentials, guest
-invite ...) -> 5 escalation (admin role, CA / federation change). Steps about the same account whose stages rise
-in time order, each within 3 days of the previous one's last activity (a running campaign counts until its last
-attempt), form a chain. An admin role activated from the account's own surroundings is such a step only in hindsight
-(see below); activated from unfamiliar surroundings it is an alert and a full step. It becomes a reminder ("Possible attack chain: ...") if it starts with stage 1/2 and
-reaches 3+, or covers three stages - so "abroad, then a new passkey" stays quiet. One pair of two is a chain as
-well: a sign-in that may not be the user (3) followed by a grab for power (5: a role, a policy, a federation, an
-outside organisation let in, a mass deletion), when both are at least Medium. And a sign-in rated High on its
-own (3) followed by a way to stay (4: a device registered, an MFA method, a consent) - "MFA completed through a
-datacenter, then a device registered" is the takeover itself. A chain must combine at least
-two different detections; a step must be at least Low on its own (score >= 25); an "access" step whose sign-ins
-all failed counts as targeting. Score = strongest step + 10 per further step (+10 if the password was known and
-something followed); two-step chains stay Medium unless a step is High on its own.
+**What follows on from what** (`radar/ties.py`, each time an alert is stored). RADAR raises no alert of its own for
+a series of steps. An alert that follows on from an earlier one says so - under its title in the reminders and on
+top of its details - and is rated higher for it. What decides is proof that both alerts carry, recorded when their
+findings were made - never the same account and a close time alone.
 
-*What was dismissed:* a step dismissed before the later steps were known counts in full - dismissing each step by
-itself is how a chain gets overlooked. A step dismissed with the whole chain on screen is settled: it adds +5
-instead of +10, the chain is rated by its strongest step that is not settled, and a chain whose real steps are all
-settled leaves the reminders (as does one whose steps no longer add up after a rule change). Guessing at a
-disabled account starts no chain. A chain lists each step once, with the state it has now. Dismissing a chain
-offers to dismiss its open steps as well, and dismissing its last open steps offers the chain.
+*The proof.* Every finding records what it saw that can tie it to another one (its keys, `ProofKey` in
+`plugin_api.py`) when it is made - by a scan, and by the run of the rules after an update - from the sign-ins and
+audit entries at hand then: a background sign-in is gone after a few hours, its key stays.
+- A finding of the sign-in checks: the address, session and device of every sign-in behind it (none of the
+  enrolment service's sign-ins for a company device), the session its *Session ID* field names, the device it saw
+  being registered, and the known attacker addresses it names or its evidence shows. For an account change behind
+  it (an MFA change, a role activation, a reported prompt): the admin who made it to the account, the address the
+  audit entry names and - when whoever made it had exactly one session among their sign-ins from that address in
+  the hour before it (up to 5 minutes after) - that session.
+- A finding of the audit watch, from each audit entry behind it: the account that did it to somebody or something
+  else (another account, an application, a group, a policy - not its own account, its own device or the role it
+  took), the address it was done from, the device it registered, the key id of a credential it added to an
+  application (only an id the entry gives in full) and the known attacker address the finding names. Responses
+  (sessions revoked, a password reset ...) record nothing.
+- An application's own sign-ins: the credential it signed in with and the address - the address is its own when
+  the application signed in from that network (/24) before.
 
-*In hindsight:* a finding that was only logged (score 10-24) can be a step of a chain that two real steps already
-make (+5 instead of +10); it never starts a chain and never makes one. *Slow attacks:* the look-back is 30 days,
-and two steps that are each at least Medium (45) may lie up to 10 days apart instead of 3.
+One key per kind, value and source, at its latest use; at most 40 of a kind per finding, the newest. The alert keeps
+every key its findings brought: a later scan adds what it saw, nothing is replaced or taken away, and the keys go
+only with the alert.
+
+*The account's own.* Each key says whether it was the account's own at the time of the finding's first event; an
+own key never ties two alerts. An address was the account's own when it was an office in the settings
+(`trusted_ips`), a trusted named location that was one then already, an address at least 3 accounts had already
+signed in from more than 3 days before, or the account's own place then: its /24 (IPv6: its /64) in use by the account
+since more than 12 hours before (`scoring.familiar_after_hours`), or a device of its own (or a company device it
+already had) signing in from that network within 2 hours of the use. A device was the account's own when it was
+one then (in use long enough and vouched for, see *Familiar needs age* above); a session when it was used from an
+address or a device of the account's own; an application's credential when the application had used it before,
+and from that network. A device or credential a finding saw being added is not the account's own - except a
+device that came through the organisation's own enrolment -, and a known attacker address is nobody's. What became
+known only after the first event makes nothing the account's own - a named location added later, a device that has
+been in use long enough only by now: an attacker who adds the one or registers the other must not make his own
+steps look like the person's. For a client on IPv6 Entra writes one of Microsoft's own IPv4 addresses into the audit
+log: when the one who made the change has no successful sign-in from that address in the hour before the entry (up
+to 5 minutes after) and was on IPv6 then, the address is such a gateway - shared by everybody, nobody's place - and
+counts as own: it ties nothing. The audit watch judges the addresses of its entries with the sign-in checks'
+history; the offices of their settings are not read there (an office counts by the many accounts signing in from it).
+
+*How far along.* Whether a later step "goes further" is told by the stage of its rule (`radar/chains.py`):
+1 targeted (password guessing, sprays, attack tools, an MFA-excluded account tried) -> 2 password known (MFA stopped
+it, MFA prompts denied, a prompt reported as not the user's) -> 3 suspicious access (risky sign-in, new country,
+unfamiliar surroundings, impossible travel, session theft, AiTM, device code, legacy protocols, a wave of unusual
+sign-ins ...) -> 4 persistence (MFA change, device registration, admin tools, consent, app credentials and owners,
+guest invite, MFA exclusion, a new domain or reply address ...) -> 5 escalation (an admin role given or activated,
+Conditional Access, federation, named locations, the sign-in methods policy, privileged groups, partners and
+cross-tenant trust, BitLocker / LAPS reads, mass deletion). A guessing campaign in which the password worked is
+stage 2; a known attacker address used again is 1, 2 with the right password, 3 with a successful sign-in - both only for the accounts whose password they got, stage 1 for those only tried; an
+application signing in from a country it never used is 5, its secrets tried from outside its networks 1, a new or
+failing credential no stage at all. "Goes further" is a strictly higher stage.
+
+*The ties.* B follows on from A when B came after A - up to 2 hours before it when B goes further (the sign-in and
+audit logs can swap neighbouring events) -, they are alerts of two different rules, both are steps (no response, no
+notice of RADAR's own, no report, no attack-chain alert of an earlier version, nothing merged into another alert),
+A was at least Low as its rule judged it - whatever became of it since - and the first of these holds. "On one
+account": the two share an account or application they are about, not through the one who only did it to somebody
+else. "Under suspicion": A is about that account and at least Medium. The windows run between the moments the
+shared value was seen; in time, between the two alerts.
+
+| Tie | Within | When | The step says |
+|---|---|---|---|
+| Session | 24 h | the same sign-in session, not the account's own on both sides. On one account when B goes further; across accounts when the account under suspicion is the one that did B | *same session*; *in admin@contoso.com's session* |
+| Known attacker address | 7 days | the same known attacker address: across accounts always, on one account when B goes further | *the same known attacker address* |
+| Address | 72 h | the same address, new to the account at A (what it became by B does not count, unless B came from a device that is the person's own). On one account when B goes further; across accounts when the account under suspicion is the one that did B | *same address, new to the account*; *from the address of admin@contoso.com's session* |
+| Device | 72 h | A registered a device that was not the account's own, B is a sign-in of the same account with it | *the device registered then* |
+| Credential | 7 days | A saw a credential added to an application, B is a sign-in with it. Not when B came from a network the application signed in from before: a new secret used where the application always runs is a rotation. | *the credential added then* |
+| In time | 24 h | nothing shared: the same account, B goes further, and A is *password known* for that account (stage 2) with B at stage 3 or more - or both are at least Medium and B is at stage 4 or more. Never when it is not known where one of the two came from (its notes could not be worked out and it holds no address or device of its own) | *nothing shared; it followed within 6 h* |
+
+*Two guards.* What its rule rated below 10 follows on from nothing (a consent that only lets an app sign somebody in), also when
+a reassessment rates it so later. An alert a context signal follows on from is not its correlation partner as well:
+one earlier alert raises it once. Where the lines would take a score past 100 or below 0 they give way - the tie
+line first - so the points of a tie, a correlation and a response add up to the score. What its rule judged harmless (below Low: logged only, such as a role activated at the desk) follows
+on only from a suspicion of at least Medium: a Low finding does not bring an administrator's logged routine up. And
+two rules that judge the very same sign-in are one event seen twice, not one step after another: when both alerts
+hold the same sign-in, B does not follow on from A - unless B is stage 4 or 5 (what was done in that sign-in, a
+method added, a device registered, stays a step).
+
+*Never a tie:* the same account and a close time alone (beyond the in-time tie above), the same country, keys that
+were the account's own, two accounts at one new address (unless it is a known attacker address, or the account
+under suspicion acted on the other). A step made wholly from the person's own place or device - every key of it
+that says where it came from (address, known attacker address, device) is own - is the person's own doing: as the
+later step it follows on neither in time nor through a device or a credential (the person set the device up and
+used it), as the earlier one nothing follows on from it in time (an MFA prompt reported by mistake from the
+person's own laptop is no *password known*). Nor does the person's own device at a place that became theirs: an
+address that is the account's own by the later step, used from a device of the person's own, ties nothing (a
+hotel, a new home line).
+
+*New at the earlier step is what counts.* Whether an address is the account's own is settled at the earlier step:
+one that was new then does not become the person's by being held for a day - that is exactly what somebody who got
+in does before the next step. So the address tie goes by A's key, whatever B's says, and in time an address of B
+that was new at A is not the person's place - unless B came from a device of the person's own: then the place
+became theirs.
+
+*The rating.* B's score is raised to the higher of its own score and A's own score, plus 10 (in time: plus 5), at
+most 100 - one line in its risk assessment: *Follows on from <A's title> (<the sentence above>)*. An alert's own
+score is what its rule gave it: without what responses took off or added, what correlations added and what a tie
+added. Of several earlier steps the one that raises it most (then the oldest) gives the line. It is worked out from
+the own score each time the alert is stored, reassessed or correlated, so it never stacks: a step after a raised
+step is raised by that step's own score, not by what a tie made of it. What a correlation or a response adds or
+takes off comes after the tie line and keeps its points; where they would take the score past 100 the tie line
+gives way, so the points shown always add up to the score. The alert shows the severity of its raised score (a
+response still lowers it); A keeps its own.
+
+*Written once.* The store looks for ties each time an alert is stored: among the alerts of the 7 days before and
+after it that share a key with it or are about one of its accounts - both ways, because the log of the earlier
+step can arrive after the later one (the audit log is late, a backlog is read after days off). A tie is written
+once, on the later alert, with its sentence, and never worked out again: it is a fact about two alerts, kept as
+long as both are.
+
+*When an alert comes back.* When a new tie raises an alert - also one that was dismissed, snoozed or only logged -
+and it then reaches the level that pops up (`notify_min_severity`), it comes back as a reminder, marked new: a
+device registration, only a record on its own, comes up when it was made from the new address a device-code phish
+came from shortly before. Not when *Don't remind again* covers its rule and account at that severity, and not for an
+alert about what happened before RADAR was updated to this version: that is tied and rated, but not brought back
+(the first scans would otherwise return alerts dismissed long ago). The same ties worked out again bring nothing back.
+
+*Attack chains and incidents of earlier versions.* RADAR no longer raises "Possible attack chain" or "Attack across
+N accounts" alerts, the *Incidents* page is gone, and the setting `general.attack_chains` is no longer read. Chain
+alerts that were still open or snoozed are dismissed when RADAR starts after the update, with *Closed*: "RADAR no
+longer raises attack-chain alerts; what follows on from what is now shown on the alert itself". The others stay in
+the alert history as they were; none of them is a step of anything.
+
+*What the screens show.* One row of the reminders is one decision. A row is shown by its latest step and stands for
+the open alerts (reminders or snoozed) it follows on from - directly or through other steps - and for the earlier
+open alerts of the same rule about the same account, and again for theirs; its level and score are the highest
+among them. *Dismiss*, *Snooze* and *Don't remind again* act on all of it (*Don't remind again* switches off only
+the rule of the alert itself; the others are dismissed and their rules stay on); what was dismissed before stays as
+it was. The tray menu and the title of the reminders count rows. Under a row's title are at most two lines:
+- *follows on from "Sign-in through a phishing proxy…", 07.12. 09:14 UTC+1 (+1 more)*: the latest earlier step,
+  its title cut at 40 characters, and how many earlier steps there are besides;
+- *repeated: 3rd time since 02.12. · earlier ones dismissed, last 05.12. · same device and address as before*: the
+  earlier alerts of the same rule about an account both name, or an application both name by its id, in the 30 days before; then how many
+  are still open - or when the last was dismissed, or that they were only logged -; then what the alert names
+  under *Device*, *IP address* (*IP addresses*), *Country* and *Application* (*App*) just as an earlier one did.
+
+A page in *Search* shows the first line under each open alert as well. On top of an alert's details, for an alert
+that is part of a story - from either end -, a card: *How it came about* when the alert is the last step, *What
+followed* when later steps follow on from it. It lists the steps oldest first (at most 10), each with its time and
+title (a link; the alert itself in bold, with *this alert* under it) and under it the sentence of its tie to the
+step above (*same session*, *nothing shared; it followed within 6 h* ...; a tie to another step names that step)
+and how it left the reminders: *still open*, *you dismissed it <time>*, *closed by RADAR <time>*, *merged into
+"..."* or *logged only*. Then what was done about its accounts after the last step - *Since then: Sessions revoked:
+..., <time>; ...* (sessions revoked, a password reset, the account disabled or enabled, a registered device removed;
+four named, the rest counted) - or *No sessions revoked, no password reset since.* The *Repeated* line ends the card,
+with links to the earlier alerts (*Earlier:* the newest five, the rest counted); for an alert that is no step of a
+story but came before, it is the whole card. The risk assessment then names the
+tie only as *Follows on from an earlier step*, with its points.
+
+*What it does not see.*
+- An attacker who uses a new address for every step, with a first step below Medium: nothing is shared, and in time
+  ties only after *password known* or between two steps of at least Medium, the later a way to stay or more power.
+- Steps through the person's own device (a session taken over on it, malware): its keys are the account's own and
+  tie nothing - the scores stay as they are.
+- Steps further apart than the windows: a day for a session and in time, 72 hours for an address or a device,
+  7 days for a known attacker address or a credential.
+- What an application does with a consent: what it reads with the permission is in no log RADAR reads, and its
+  sign-ins carry nothing the consent recorded.
+- Mailbox rules: RADAR reads no mailbox and no mailbox audit, so an inbox rule set up after a phish is no step.
+- Alerts made before this version: proof is recorded only for findings made from this version on. An alert stored
+  before has none - unless a scan or a reassessment of this version finds it again - and is tied only in time.
 
 **Known attacker addresses** (`signin_threats/indicators.py`, setting `hostile_indicators`: `enabled`, `days` = 7).
 Rules judge one account at a time; what one of them proves about an address is kept and used by all. After every
@@ -369,8 +563,8 @@ address shared by several accounts, attack-tool
 sign-ins, a password spray (+15). Only sign-ins foreign to their account mark an address (no office network; no
 device, network or address the account used before), never an address three or more accounts regularly sign in
 from (a hotel, a mobile carrier). The mark then counts in **every rule's assessment** of a sign-in from that
-address - to any account, or to the same account later - as "Known attacker address: used in ...", except for
-sign-ins from a device the account already used. It never counts against the sign-ins it was derived from. Alerts
+address - to any account, when the sign-in came after what proved it, whichever scan judged which (a scan that proves an address judges its own later sign-ins again with it) - as "Known attacker address: used in ...", except for
+sign-ins from a device the account already used. It never counts against the sign-ins it was proved with, and proved again it keeps its first time. Alerts
 whose evidence contains such an address get the field *Known attacker address*.
 
 *Networks that only guess.* A guessing campaign changes its address with every attempt, so its addresses say
@@ -380,44 +574,6 @@ the tenant has ever signed in, is remembered as well. It adds +15 to the assessm
 from it (a successful sign-in, a right password that was stopped), on no device and no network the account knows -
 never to the guessing itself, and no longer once anybody signs in from that network (a mobile carrier or a home
 provider stops being one with the first person on it).
-
-*Applications* have chains too. What is planted on an application (a credential, an owner, a consent: 4) and
-the application then signing in from a country it never used (5) is a chain about the application; its secrets
-being tried from outside its networks count as targeting (1). A new credential that is simply used, or one that
-keeps failing, is operations and no step. An account under suspicion that did something to an application is
-taken together with it like with another account ("Attack across 2 accounts / applications").
-
-**Attacks across accounts** (`chains.spread_findings`). Accounts are taken together when their alerts name the
-same known attacker address, or when an account that was already under real suspicion acted on another one
-afterwards (*Initiated by* / *Invited by*: reset its MFA, gave it a role, invited it ...). Under suspicion means
-evidence that somebody else may be IN the account: its password is known, or a sign-in of at least Medium that may
-not be the user (and was not dismissed). What the account DOES with its rights - a role it assigned, a policy it
-changed - is no such evidence: an administrator at work would be tied to everybody they administer. The account
-that was acted on is part of the story from that moment on; what it did before belongs to nobody else's story.
-An administrator nobody suspects joins nothing, and what is
-done ABOUT an account - disabling it, enabling it again, revoking its sessions - is the answer to an attack and
-ties nobody together. Over the alerts of such a group the same chain is looked for; when it
-runs across at least two accounts it is raised as "Attack across N accounts: ..." (chain score +15).
-
-**Incidents** (`radar/incidents.py`, RADAR window > Incidents). Alerts that were reminders (at least Low, not only
-logged) about the same account or the same known attacker address, no more than 7 days apart, are one incident;
-chains of such pairs join. Chain alerts name the incident; responses (sessions revoked, password reset, account
-disabled, and a registered device removed again - which answers the alert about the registration of exactly that
-device, by its id) and logged-only findings are shown with it as context but neither make an incident nor join two. The
-window lists the incidents of the last 30 days with their alerts in order; the open reminders of one incident can
-be dismissed together.
-
-"About an account" means the account it happened to. An alert that only names an account - as the one who did
-something (*Initiated by* / *Invited by*: a consent, a policy change, a key that was read) or as one an
-administrator's change was done to (*Done to*: five people given a role) - joins an incident about that account
-when it comes after an alert about the account itself that is still open, at least Medium, or a chain; a Low
-alert that was looked at and dismissed is not reopened by it. Two things an administrator did are their work, not
-an incident, and the people an administrator did something for do not become one. An application ties alerts together through its own sign-ins (a new credential or consent,
-then a sign-in from somewhere new) - a credential and a consent alone are an application being set up. Not part
-of an incident: an alert that was merged into another (and is no reminder again), a chain that no longer holds, and what merely does not
-work (a failing app credential; RADAR's own notices, such as a check that keeps failing). How far an incident got is told by what is still open; a stage whose alerts
-were all dismissed is shown as settled. A single alert is never an incident, however severe: it is in the
-reminders and the alert history.
 
 **Microsoft 365 support cases.** Opening a case in the admin center adds the Microsoft Support tenant
 (`b4c546a4-…`) as cross-tenant service provider (actor: the admin, recorded silently); while an engineer works on it,
@@ -433,9 +589,9 @@ consent is an admin decision, mostly routine. Grouped per app and week:
 |---|---|
 | App-only permission that controls the tenant (`AppRoleAssignment.ReadWrite.All`, `RoleManagement.ReadWrite.Directory`, `Application.ReadWrite.All`, `DelegatedPermissionGrant.ReadWrite.All`, `Group(Member).ReadWrite.All`, `full_access_as_app` …) | alert, 75 |
 | App-only access to content (mail, files, sites, chats, calendars, hunting …) or any `*.ReadWrite*` | alert, 55 |
-| App-only read of directory data; any delegated consent (acts within each user's own rights) | **signal** 5–35: alerts only with another ≥ Medium alert about the consenting admin or the app from up to 7 days before the consent to 1 day after it (+25) - the suspicion comes first. Consents that only let an app sign people in (below 10) are left out. App credential/consent alerts do not count as partner (app onboarding), nor does a chain the consent is itself a step of. When the partner no longer counts, the consent goes back to being context |
+| App-only read of directory data; any delegated consent (acts within each user's own rights) | **signal** 5–35: alerts only with another ≥ Medium alert about the consenting admin or the app from up to 7 days before the consent to 1 day after it (+25) - the suspicion comes first. Consents that only let an app sign people in (below 10) are left out. App credential/consent alerts do not count as partner (app onboarding), nor does an attack-chain alert of an earlier version that the consent is itself a step of. When the partner no longer counts, the consent goes back to being context |
 | The same permission granted to the same app again (just-in-time pattern, remembered in plugin state per application - its service principal, not its name: a new app named like one that holds a permission is judged as new. What versions before 1.0.14 kept by name is moved, at the first scans after the update, to the applications that carry the name then) | signal ("re-grant") |
-| A non-admin consented while user consent is disabled / user consent switched on in the authorization policy | alert, ≥ 70 |
+| A non-admin consented while user consent is disabled / user consent switched on in the authorization policy (a setting that cannot be read is not taken as disabled: the consent is judged by what was granted, and a line says so) | alert, ≥ 70 |
 
 Your automation (`automation_initiators`) gets -30 only if no person was involved. When an app grants a
 permission to itself, the alert shows what the same program did with it and when it removed it again
@@ -473,8 +629,8 @@ for up to 30 days. What was done **before** an alert's first event is no answer 
 its cause: a password reset (Entra logs "sessions revoked" with it) and the person signs in minutes later; an account
 disabled, and then a sign-in of it. Successful sign-ins of the alert more than 10 minutes after a response (the audit
 log and the sign-in log do not agree to the minute) mean it did not end it: the response counts for nothing, +15
-("the activity continued after the response"), and a dismissed alert comes back once. Refused attempts after it change
-nothing. An alert about several accounts is answered only by what was done about all of them. A slow password spray
+("the activity continued after the response"), a dismissed alert comes back once and an open one already seen is marked new once - for each response, also when RADAR stopped before it had linked it (the next scan tells it). Refused attempts after it change
+nothing. An alert about several accounts is answered only by what was done about all of them. A slow password spray - like a known attacker address used on several accounts -
 names every account it tried, but what needs doing is about the accounts that got past the password and those whose
 own sign-in is to check: a password reset or the account disabled counts for it when each of those accounts has it -
 its points once, not per account - and only that account's own successful sign-ins after its response mean it did not
@@ -483,7 +639,7 @@ was done about an account that did not get in changes nothing, revoking the sess
 guessed password still works), and a campaign nobody got into is answered by nothing. This is worked out afresh with
 every scan and once at start, so an alert that carries a response that no longer counts loses it, with its points.
 Only the relevant audit categories are fetched (provisioning/sync is ~65 % of the
-volume), Microsoft system actors (`system_initiators`: MS-PIM, AAD App Management, Cloud Sync, …) and the PIM
+volume), Microsoft system actors (`system_initiators`: MS-PIM, AAD App Management, Cloud Sync, … - an application counts as one only when it has such a name and belongs to Microsoft's own tenant, read from the directory; the name alone counts where the entry names no application, and a user account never counts as one: whoever creates an account chooses its name) and the PIM
 activation lifecycle are ignored, role changes are rated by role (Global/Privileged Role/Security/CA Admin …
 High), your own automations (`automation_initiators`) get −30 so routine changes are
 logged without pop-up, and reminders are grouped per person and day (consent/credential changes per week).

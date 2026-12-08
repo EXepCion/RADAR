@@ -1,15 +1,13 @@
 """What happens seconds apart must not vouch for itself: a device registered a moment ago is not the user's known
 device, a network first used a minute ago is not a usual one. And the alert about a registration names the device."""
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
-from radar import chains, linkify
-from radar.alerts import AlertCenter
-from radar.plugin_api import Finding, Severity
+from radar import linkify
+from radar.plugin_api import Severity
 from radar.plugins.directory_audit import DirectoryAuditPlugin
 from radar.plugins.signin_threats import netintel, rules
 from radar.plugins.signin_threats.models import AccountChange
 from radar.plugins.signin_threats.rules import RuleContext
-from radar.store import Store
 
 from conftest import T0, make_signin
 
@@ -188,47 +186,7 @@ def test_a_registration_without_details_still_works():
     assert f.fields == {"User": "anna@contoso.com", "Device": "WS-00001"}
 
 
-# ------------------------------------------------------------------------------- the chain
-NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
-USER = "anna@contoso.com"
-
-
-def step(key, rule, score, hours_ago, signal=""):
-    sev = Severity.HIGH if score >= 70 else Severity.MEDIUM if score >= 45 else Severity.LOW if score >= 25 else Severity.INFO
-    return Finding(key=key, rule_id=rule, severity=sev, score=score, title=f"{rule} {USER}", signal=signal,
-                   occurred_at=NOW - timedelta(hours=hours_ago), fields={"User": USER}, subjects=[USER])
-
-
-def chain_for(*findings):
-    ac = AlertCenter(Store(":memory:"))
-    ac.ingest("signin_threats", list(findings))
-    return chains.chain_findings(ac.since(NOW - timedelta(days=30)), NOW)
-
-
-def test_a_sign_in_rated_high_followed_by_a_way_to_stay_is_a_chain():
-    out = chain_for(step("aitm", "aitm_replay", 70, 3), step("dev", "device_registration", 30, 2.9, "device_registered"))
-    assert len(out) == 1 and out[0].fields["Chain"] == "Suspicious access -> Persistence"
-    assert out[0].severity == Severity.HIGH
-
-
-def test_travel_followed_by_a_new_device_or_method_stays_quiet():
-    assert chain_for(step("nc", "new_country", 50, 3), step("dev", "device_registration", 30, 2, "device_registered")) == []
-    assert chain_for(step("nc", "new_country", 69, 3), step("mfa", "mfa_change", 30, 2)) == []
-    # a step judged harmless on its own does not complete it either
-    assert chain_for(step("aitm", "aitm_replay", 70, 3), step("mfa", "mfa_change", 10, 2)) == []
-    # and the way to stay has to come afterwards
-    assert chain_for(step("dev", "device_registration", 30, 30, "device_registered"), step("aitm", "aitm_replay", 70, 3)) == []
-
-
-def test_an_older_weaker_sign_in_does_not_take_the_place_of_the_one_that_matters():
-    """Nine days ago the account travelled (Medium, dismissed). Today: a sign-in rated High, then a device. The
-    chain is today's - the old trip could come before the device too, but it is not what happened."""
-    out = chain_for(step("trip", "new_country", 50, 9 * 24), step("aitm", "aitm_replay", 70, 3),
-                    step("travel", "impossible_travel", 80, 3), step("reg", "sensitive_app", 60, 2.9))
-    assert len(out) == 1 and out[0].severity == Severity.HIGH
-    assert [r["Step"].split()[0] for r in out[0].evidence] == ["impossible_travel", "sensitive_app"]
-
-
+# (what follows on from what - a sign-in rated High, then a way to stay: test_ties_scenarios)
 # ------------------------------------------------------------------ a reason the log leaves blank
 def test_a_blank_reason_in_the_log_is_not_shown_as_the_change():
     audit = {"id": "Device Registration Service_x_2", "result": "success", "resultReason": "(blank)",

@@ -242,7 +242,7 @@ class Machines:
                     machine = True
                 elif person is None or b < person:
                     person = b
-        return person if machine else self.rc.history.first_use(user_id, "country", country)
+        return person if machine else self.rc.profile(user_id).first_use("country", country)
 
     def networks(self, user_id: str) -> dict[int, tuple[datetime | None, int]]:
         """The networks the account used on such a machine: what it did on each of them otherwise - (first use,
@@ -266,6 +266,11 @@ class Machines:
     def colleagues(self, asn: int, before: datetime, user_id: str) -> int:
         """How many other accounts used a network before ``before`` - not counting those that used it only on such
         a machine (eight people on one virtual machine do not make its cloud a network people work from)."""
+        return len(self.rc.history.asn_users(asn, before) - self.only_machines(asn) - {user_id})
+
+    def only_machines(self, asn: int) -> set[str]:
+        """The accounts that used a network only on a machine whose place is not the person's (worked out once per
+        network and run)."""
         if asn not in self._only_machines:
             self._load()
             use: dict[str, set[bool]] = defaultdict(set)
@@ -273,4 +278,4 @@ class Machines:
             for o, b in self.rc.history.network_runs(asn, users if self._anyone else users & self._users):
                 use[o.user_id].add(bool(self.label(o, b)))
             self._only_machines[asn] = {u for u, kinds in use.items() if kinds == {True}}
-        return len(self.rc.history.asn_users(asn, before) - self._only_machines[asn] - {user_id})
+        return self._only_machines[asn]

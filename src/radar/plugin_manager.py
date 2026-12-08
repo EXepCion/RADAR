@@ -195,6 +195,16 @@ class PluginManager:
         ctx = self._contexts.get(plugin_id)
         return list(ctx.failing) if ctx is not None else []
 
+    def behind(self, plugin_id: str) -> list[str]:
+        """What the plugin's last run says it does not keep up with ([]: it keeps up - or the run failed)."""
+        ctx = self._contexts.get(plugin_id)
+        return list(ctx.behind) if ctx is not None else []
+
+    def again(self, plugin_id: str) -> bool:
+        """The plugin's last run has more to do right away (PluginContext.again; False after a run that failed)."""
+        ctx = self._contexts.get(plugin_id)
+        return bool(ctx is not None and ctx.again)
+
     # ---------------------------------------------------------------- run
     def build_context(self, plugin_id: str, defer: bool = False) -> PluginContext:
         rt = self.runtimes[plugin_id]

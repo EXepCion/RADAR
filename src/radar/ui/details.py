@@ -1,5 +1,10 @@
-"""Details ("Open Item") window in the Windows 11 style: header with severity badge, command bar, cards for what
-happened / details / recommendation, risk assessment, quick links into Entra, and the evidence table.
+"""Details ("Open Item") window in the Windows 11 style: header with severity badge, command bar, cards for the
+alert's story / what happened / details / recommendation, risk assessment, quick links into Entra, and the evidence
+table.
+
+On top, for an alert that is a step of a story (radar.ties) - from either end - the steps oldest first, each with how it
+follows on and how it left the reminders, then what was done about its accounts since; and for an alert that came
+before, how often and what became of the earlier ones (radar.ui.story).
 
 Everything wraps and scrolls instead of being cut off; users, IPs, apps, groups, roles, permissions and log IDs
 are links (click = most useful action, right-click = all actions + copy); the selected evidence row is shown
@@ -7,16 +12,17 @@ in full below the table, and double-clicking it opens the original log entry / t
 """
 from __future__ import annotations
 
+import logging
 import tkinter as tk
 from tkinter import ttk
 from typing import TYPE_CHECKING, Callable
 
 from PIL import ImageTk
 
-from .. import linkify
+from .. import linkify, timefmt
 from ..alerts import Alert
 from ..linkify import Entity
-from . import icons, theme
+from . import icons, story, theme
 from .. import quiet as quiet_rules
 from .richtext import (LinkHandler, StatusLine, attach_table_menu, card, card_label, fit_columns, pill,
                        stable_label,
@@ -30,6 +36,7 @@ from .theme import px
 if TYPE_CHECKING:  # pragma: no cover
     from ..app import App
 
+log = logging.getLogger(__name__)
 ENTRA_SIGNIN_LOGS = linkify.SIGNIN_LOGS_URL
 DEFAULT_HINT = ""  # (the line at the bottom says what a link under the pointer does, and what was done)
 WIDTH, HEIGHT = 1120, 1040
@@ -38,10 +45,6 @@ WIDE_FROM = 1700      # from this window width the evidence stands beside the ca
 BODY_MARGIN = 20      # px left and right of the cards / evidence area
 MIN_EVIDENCE = 260    # px the evidence keeps when the cards need more room than there is
 TWO_COLUMNS_FROM = 860  # px: from this width of the cards area the details stand beside the story, not below it
-
-
-def _some(values: list[str], limit: int = 3) -> str:
-    return ", ".join(values[:limit]) + (f" +{len(values) - limit}" if len(values) > limit else "")
 
 
 def portal_hint(request_id: str, tab: str, date: str) -> str:
@@ -139,6 +142,7 @@ class DetailsWindow:
         self._small = ImageTk.PhotoImage(icons.bell(32), master=root)
         top.iconphoto(False, self._small)
         top.bind("<Escape>", lambda _e: top.destroy())
+        top.bind("<Destroy>", self._closed, add="+")
         self._build()
         self._shown = self._signature()
         theme.style_window(top, prepare=self._fit_panes)  # panes are split before the window is visible
@@ -149,6 +153,11 @@ class DetailsWindow:
         #  above them, see theme.stay_in_front)
         top.after(400, lambda: None if theme.is_raised(top) or not top.winfo_exists() else top.attributes("-topmost", False))
         top.after(120, self._animate_risk)
+
+    def _closed(self, event: tk.Event) -> None:
+        """Its own images go when it closes, on the Tk thread - not left to the cycle collector (theme)."""
+        if event.widget is self.top:
+            self._icon = self._small = None
 
     def _reset(self) -> None:
         """What a (re)build of the window's content starts from."""
@@ -168,12 +177,11 @@ class DetailsWindow:
         self._rows: dict[str, dict[str, str]] = {}
 
     def _signature(self) -> tuple:
-        """Everything of the alert the window shows: when this changes, the window is out of date."""
+        """Everything of the alert the window shows - its story too: when this changes, the window is out of date."""
         a = self.alert
-        incident = self._incident()
         return (a.title, int(a.severity), a.score, a.status, a.summary, a.recommendation, tuple(a.fields.items()),
                 tuple(map(tuple, a.factors)), repr(a.evidence), tuple(map(tuple, a.links)), self._when(),
-                (incident.id, incident.title, incident.state_text, tuple(incident.accounts)) if incident else None)
+                self._tell().key())
 
     def update_alert(self, alert: Alert) -> bool:
         """The stored alert as it is now (after a scan, a response, a dismissal). When anything the window shows
@@ -308,12 +316,13 @@ class DetailsWindow:
 
     def _info(self, parent: ttk.Frame) -> None:
         a = self.alert
+        told = self.told = self._tell()
         quick = quick_links(a)
         if a.factors or quick:
             self._side_column(parent, quick)
         box = self._cards_box = ttk.Frame(parent)
         box.pack(side="left", fill="both", expand=True)
-        # The story (What happened / Part of an incident / Recommended action) and the facts (Details).
+        # The story (How it came about / What happened / Recommended action) and the facts (Details).
         # In a narrow window they are one scrolling text of cards, one below the other. When the area is wide
         # enough, short cards one below the other would leave half of it empty while the risk column and the
         # evidence are short of room: the facts then stand BESIDE the story, with the Entra links below them.
@@ -345,22 +354,10 @@ class DetailsWindow:
                     facts.write("\n", "card", "quick")
                 facts.end_card()
             box.bind("<Configure>", lambda e: self._set_columns(e.width >= px(TWO_COLUMNS_FROM)), add="+")
-        first = True
+        first = self._story_card(text, told, pad)
         if a.summary:
-            text.begin_card("What happened", first=True)
+            text.begin_card("What happened", first=first)
             text.write_value(a.summary, tags=("card",))
-            text.write("\n", "card")
-            text.end_card()
-            first = False
-        incident = self._incident()
-        if incident is not None:
-            # this alert is one of several that belong together: say so, and lead to the whole story
-            others = len(incident.reminders) - 1
-            text.begin_card("Part of an incident", first=first)
-            text.write_link(incident.title, Entity("incident", incident.id), tags=("card",))
-            text.write("\n", "card")
-            text.write_value(f"{incident.state_text} This alert and {others} other{'s' if others != 1 else ''} about "
-                             f"{_some(incident.accounts) or 'the same attacker address'} belong together.", tags=("card",))
             text.write("\n", "card")
             text.end_card()
             first = False
@@ -403,13 +400,61 @@ class DetailsWindow:
             need = max(need, self.facts.text_height())
         return need + px(4)
 
-    def _incident(self):
-        """The incident this alert belongs to, if any (not for a live finding that is not stored)."""
-        find = getattr(self.app, "incident_of", None)
+    def _tell(self) -> story.Told:
+        """The alert's story as the store has it now (nothing for a live finding that is not stored)."""
+        center = getattr(self.app, "alerts", None)
+        if center is None or not self.alert.id:
+            return story.Told()
         try:
-            return find(self.alert) if find else None
-        except Exception:  # noqa: BLE001 - the details must open whatever the grouping does
-            return None
+            return story.tell(center, self.alert)
+        except Exception:  # noqa: BLE001 - the details must open whatever happens to reading the story
+            log.exception("The story of an alert could not be read")
+            return story.Told()
+
+    def _story_card(self, text, told: story.Told, pad: int) -> bool:
+        """The card on top: the steps of the alert's story, oldest first - each with its time, its title (a link to
+        that alert; this one marked) and under it how it follows on and how it left - then what was done since; and
+        how often the same came before, with links to the earlier ones. Returns whether the next card is the first."""
+        if told.empty:
+            return True
+        indent = pad + px(16)
+        text.tag_configure("story_note", lmargin1=indent, lmargin2=indent, spacing3=px(6))
+        text.tag_configure("story_step", lmargin2=indent)
+        text.tag_configure("story_end", spacing1=px(6))
+        for tag in ("story_note", "story_step", "story_end"):
+            text.tag_raise(tag, "card")
+        text.begin_card(told.heading, first=True)
+        for shown in told.steps:
+            a = shown.alert
+            text.write(f"{timefmt.stamp(a.when)}   ", "card", "muted", "story_step")
+            if shown.current:
+                text.write(a.title, "card", "bold", "story_step")
+            else:
+                text.write_link(a.title, Entity("alert", a.title, ref=str(a.id)), tags=("card", "story_step"),
+                                action="open_alert")
+            text.write("\n", "card", "story_step")
+            # which step is the one on screen is said on the line under it: next to a long title it would be cut in two
+            note = " · ".join(part for part in ("this alert" if shown.current else "", shown.note) if part)
+            if note:
+                text.write(f"{note}\n", "card", "muted", "story_note")
+        if told.since:
+            text.write_value(told.since, tags=("card", "story_end"))
+            text.write("\n", "card", "story_end")
+        if told.repeated:
+            ends = ("card", "story_end") if told.steps else ("card",)
+            text.write_value(told.repeated, tags=ends)
+            text.write("\n", *ends)
+            text.write("Earlier: ", "card", "muted")
+            for i, a in enumerate(told.earlier):
+                if i:
+                    text.write(story.SEP, "card", "muted")
+                text.write_link(timefmt.stamp(a.when), Entity("alert", a.title, ref=str(a.id)), tags=("card",),
+                                action="open_alert")
+            if told.more_earlier:
+                text.write(f" (+{told.more_earlier} more)", "card", "muted")
+            text.write("\n", "card")
+        text.end_card()
+        return False
 
     def header_note(self, origin: str) -> str:
         """What the header leaves out, for the pointer resting on it: detected, updated, found by which rule."""
@@ -439,7 +484,7 @@ class DetailsWindow:
         side.grid_propagate(False)  # fixed width: the text inside is grid-managed
         pad = text.card_blocks(padding=18)
         if a.factors:
-            self.risk = RiskCard(text, a, pad)  # (the same card an incident's window shows for its alerts)
+            self.risk = RiskCard(text, a, pad, steps_shown=bool(getattr(self, "told", None) and self.told.steps))
             self.bar, self._bar_fill = self.risk.bar, self.risk.fill
         if quick:
             start = text.index("end-1c")

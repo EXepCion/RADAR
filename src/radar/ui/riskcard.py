@@ -1,20 +1,26 @@
 """The risk assessment of an alert as a card: the score, large, a bar that fills to it in the colour of the
 severity, and every reason with its points (what raises the score in one colour, what lowers it in another).
 
-Written into a RichText that shows cards (``card_blocks``). The same code draws it wherever it is shown - an alert's
-details, the alert selected in an incident's window - so it looks the same everywhere.
+Written into a RichText that shows cards (``card_blocks``). The same code draws it wherever it is shown, so it looks
+the same everywhere.
+
+Where the window tells the alert's story (``steps_shown``), the reason that it follows on from an earlier step is told
+there, with the step and the sentence of what ties them: the card only says that it does, with its points.
 """
 from __future__ import annotations
 
 import tkinter as tk
 from typing import Any
 
+from .. import ties
 from . import icons, theme
 from .theme import px
 
+TIE_SHORT = "Follows on from an earlier step"
+
 
 class RiskCard:
-    def __init__(self, text: Any, alert: Any, pad: int, first: bool = True):
+    def __init__(self, text: Any, alert: Any, pad: int, first: bool = True, steps_shown: bool = False):
         self.text, self.alert = text, alert
         self.progress = 1.0
         indent = pad + px(40)
@@ -48,6 +54,8 @@ class RiskCard:
             sign = "pos" if points > 0 else "neg" if points < 0 else "muted"
             text.write(f"\t{points:+d}" if points else "\t\u00b10", "card", "factor", "bold", sign)
             text.write("\t", "card", "factor")
+            if steps_shown and str(reason).startswith(ties.TIE_PREFIX):
+                reason = TIE_SHORT   # (which step, and what ties them, the story in the same window says)
             text.write_value(reason, tags=("card", "factor"))
             text.write("\n", "card", "factor")
         text.end_card()

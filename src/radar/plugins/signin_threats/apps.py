@@ -13,7 +13,7 @@ The raw rows are not stored (12,000 a day); only a baseline per app and a weekly
 """
 from __future__ import annotations
 
-from ... import timefmt
+from ... import linkify, timefmt
 import ipaddress
 import json
 import sqlite3
@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from ...plugin_api import Finding, Severity
+from ...plugin_api import Finding, ProofKey, Severity
 from .models import parse_time
 
 LEARN_DAYS = 3
@@ -201,6 +201,20 @@ class AppStore:
         self.c.commit()
 
 
+def _credential_keys(rows: list[AppSignIn], keys: set[str], nets: set[str]) -> list[ProofKey]:
+    """What an app's sign-ins saw, as proof keys: the credential it signed in with (servicePrincipalCredentialKeyId) -
+    its own when the app used that credential before AND signed in from that network before (the baseline knows each
+    by itself, not which credential from which network) - and the address, its own when the app signed in from that
+    network before. A credential that was just added and is used from where the app always runs is a rotation: the
+    address says so."""
+    from .proofkeys import collapse, device_value
+
+    out = [ProofKey("credential", device_value(r.key_id), r.created,
+                    r.key_id in keys and network(r.ip) in nets, "sign-in") for r in rows if r.key_id]
+    out += [ProofKey("address", r.ip, r.created, network(r.ip) in nets, "sign-in") for r in rows if r.ip]
+    return collapse(out)
+
+
 def app_findings(store: AppStore, rows: list[AppSignIn], now: datetime) -> list[Finding]:
     """Judge a batch of new app sign-ins against each app's baseline, then learn from it."""
     out: list[Finding] = []
@@ -235,9 +249,9 @@ def app_findings(store: AppStore, rows: list[AppSignIn], now: datetime) -> list[
                              f"({', '.join(sorted({r.ip for r in new_cc})[:5])}). Its secret or certificate may be used by "
                              f"someone else."),
                     occurred_at=new_cc[0].created,
-                    fields={"App": app, "Usual countries": ", ".join(sorted(countries)) or "-",
+                    fields={"App": app, linkify.APP_ID_FIELD: sp, "Usual countries": ", ".join(sorted(countries)) or "-",
                             "New": ", ".join(f"{k} ({n})" for k, n in c.items())},
-                    evidence=[r.evidence() for r in new_cc[:50]],
+                    evidence=[r.evidence() for r in new_cc[:50]], keys=_credential_keys(new_cc, keys, nets),
                     recommendation=("Check with the app's owner / vendor whether it moved. If not: remove the "
                                     "credential in use, add a new one, and review what the app accessed."),
                     links=[("Entra: app sign-ins", "https://portal.azure.com/#view/Microsoft_AAD_IAM/"
@@ -251,8 +265,8 @@ def app_findings(store: AppStore, rows: list[AppSignIn], now: datetime) -> list[
                     summary=(f"{app} signed in with a credential (key {key}) it never used before - from "
                              f"{', '.join(sorted({r.country or '?' for r in used}))}. Expected after a planned "
                              f"rotation; otherwise someone added a secret to the app."),
-                    occurred_at=used[0].created, fields={"App": app, "Credential key": key},
-                    evidence=[r.evidence() for r in used[:20]],
+                    occurred_at=used[0].created, fields={"App": app, linkify.APP_ID_FIELD: sp, "Credential key": key},
+                    evidence=[r.evidence() for r in used[:20]], keys=_credential_keys(used, keys, nets),
                     recommendation="Confirm the rotation with the app owner; check the audit log for who added it."))
             if new_net:
                 out.append(Finding(
@@ -260,7 +274,9 @@ def app_findings(store: AppStore, rows: list[AppSignIn], now: datetime) -> list[
                     severity=Severity.INFO, score=10, factors=[(10, "New network range in a known country")],
                     subjects=subjects, title=f"App signs in from a new network range: {app}",
                     summary=f"{app}: {', '.join(sorted({network(r.ip) for r in new_net})[:5])} (logged only).",
-                    occurred_at=new_net[0].created, fields={"App": app}, evidence=[r.evidence() for r in new_net[:20]]))
+                    occurred_at=new_net[0].created, fields={"App": app, linkify.APP_ID_FIELD: sp},
+                    evidence=[r.evidence() for r in new_net[:20]],
+                    keys=_credential_keys(new_net, keys, nets)))
         store.learn(items)
     store.count_failures(rows)
     for sp in {r.sp_id for r in rows if not r.success and r.error_code in CREDENTIAL_ERRORS}:
@@ -293,7 +309,8 @@ def app_findings(store: AppStore, rows: list[AppSignIn], now: datetime) -> list[
                       + ". Usually an expired or rotated secret that was not updated where the app runs - the "
                         "integration does not work.")),
             occurred_at=min(lo for _, _, _, lo, _ in failed),
-            fields={"App": app, "Failures this week": str(total), "Errors": reasons, "From": ", ".join(ips[:10]),
+            fields={"App": app, linkify.APP_ID_FIELD: sp, "Failures this week": str(total), "Errors": reasons,
+                    "From": ", ".join(ips[:10]),
                     "Failing since": f"week {since.split('-W')[-1]} of {since.split('-W')[0]}",
                     "Kind": ("Possible attack on the app's credentials" if guessing else
                              "Operational: an integration that does not work - not an attack")},

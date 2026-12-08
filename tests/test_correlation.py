@@ -404,15 +404,16 @@ def test_password_reset_answers_password_alerts_only():
     got = {a.title.split(":")[0]: a for a in c.recent(20) if not a.signal}
     assert got["Correct password used, sign-in not completed"].score == 45
     assert got["Correct password used, sign-in not completed"].fields["Response"] ==         f"Password reset {timefmt.stamp_year(T + timedelta(hours=2))} by helpdesk@contoso.com"
-    assert got["Possible session token theft"].score == 60 and "Response" not in got["Possible session token theft"].fields
+    # (the stolen session and the risky sign-in follow on from the known password - in time: 60 + 5 - radar.ties)
+    assert got["Possible session token theft"].score == 65 and "Response" not in got["Possible session token theft"].fields
     assert got["Password attack from rotating IPs"].score == 60          # guessing that got nowhere: a reset changes nothing
     assert got["Password attack got past the password"].score == 45       # the password was known: it is not any more
-    assert got["Risky sign-in"].score == 45
+    assert got["Risky sign-in"].score == 50
     # the sessions are revoked a minute later (Entra does that after a reset): both are on record, both count
     c.ingest("directory_audit", [revoked(T + timedelta(hours=2, minutes=1))])
     got = {a.title.split(":")[0]: a for a in c.recent(20) if not a.signal}
-    assert got["Risky sign-in"].score == 30 and len(got["Risky sign-in"].fields["Response"].split(chr(10))) == 2
-    assert got["Possible session token theft"].score == 45               # the revocation is what answers this one
+    assert got["Risky sign-in"].score == 35 and len(got["Risky sign-in"].fields["Response"].split(chr(10))) == 2
+    assert got["Possible session token theft"].score == 50               # the revocation is what answers this one
     assert got["Correct password used, sign-in not completed"].score == 45  # ... and does nothing for a known password
     signal = [a for a in c.recent(20) if a.signal == "password_reset"][0]
     assert "Risky sign-in: jane.doe@contoso.com" in signal.fields["Related alerts"]

@@ -65,7 +65,8 @@ class CardTable(Rounded):
         self._shows: dict[str, Callable[[str], str]] = {}
         self._mode = selectmode
         self._row_h, self._head_h, self._pad = px(row_height), px(HEAD), px(PAD)
-        self._notes: dict[str, Callable[[str], str]] = {}  # column -> a second, smaller line under its text
+        self._notes: dict[str, Callable[[str], str]] = {}  # column -> smaller lines under its text
+        self._spanning: set[str] = set()                   # columns whose notes run on under the columns to their right
         self._drawn: Callable[[], None] | None = None      # told whenever the rows were drawn (scrolled, selected ...)
         self._tip: tk.Toplevel | None = None               # the whole text of a shortened cell, under the pointer
         self._tip_job: str | None = None
@@ -175,11 +176,20 @@ class CardTable(Rounded):
         y = self._order.index(str(iid)) * self._row_h - self._y + self._row_h // 2
         return top + max(self._row_h // 2, min(max(self._height(), self._row_h) - self._row_h // 2, y))
 
-    def note_of(self, column: str, note: Callable[[str], str]) -> None:
-        """A second, smaller line under the text of a column: ``note(iid)``. (Give the table a ``row_height`` that
-        has room for two lines.)"""
+    def note_of(self, column: str, note: Callable[[str], str], span: bool = False) -> None:
+        """A smaller line under the text of a column: ``note(iid)`` - several where it has line breaks. (Give the
+        table a ``row_height`` that has room for them, see set_row_height.) ``span``: the note runs on under the
+        columns to the right of it; in a row that has one, every column's text stands on the first line."""
         self._notes[column] = note
+        if span:
+            self._spanning.add(column)
         self._schedule()
+
+    def set_row_height(self, row_height: int) -> None:
+        """Another height for every row (before scaling): its notes got another number of lines."""
+        if px(row_height) != self._row_h:
+            self._row_h = px(row_height)
+            self._schedule()
 
     def image_of(self, column: str, image: Callable[[str], Any]) -> None:
         """A small picture in front of a column's text: ``image(row id)`` gives it (or None)."""
@@ -619,6 +629,11 @@ class CardTable(Rounded):
             mid = y0 + row_h // 2
             bold = any(self._tags.get(t, {}).get("font") for t in row["tags"])  # (a tag with a font: its rows are bold)
             font = theme.FONT_TABLE_BOLD if bold else theme.FONT_TABLE
+            notes = {name: str(self._notes[name](iid) or "") for name in self._notes}
+            # a note that runs on under the columns to its right: every text of the row stands on its first line
+            spread = next((len(notes[name].split("\n")) for name in self._spanning if notes.get(name)), 0)
+            line = mid - px(10) * spread
+            right = (spans[-1][1] + spans[-1][2] - self._x) if spans else width
             if self._action:
                 label, aw = self._action[0], self._action_width()
                 x2, bh = width - pad, px(30)  # (the look of the standard button: height, corners, font, hover)
@@ -641,24 +656,26 @@ class CardTable(Rounded):
                 if pill:
                     label = self._fit(text, w - 2 * pad - px(16), True)
                     tw, ph = self._bold.measure(label) + px(16), px(22)
-                    x1, y1, r = x0 + pad - px(4), mid - ph // 2, ph // 2
+                    x1, y1, r = x0 + pad - px(4), line - ph // 2, ph // 2
                     body.create_image(x1, y1, anchor="nw", image=rounded_image(body, tw, ph, r, pill[0]))
-                    body.create_text(x1 + tw // 2, mid, text=label, font=theme.FONT_TABLE_BOLD, fill=c(pill[1]))
+                    body.create_text(x1 + tw // 2, line, text=label, font=theme.FONT_TABLE_BOLD, fill=c(pill[1]))
                     continue
                 role = self._roles[name](value, row["tags"]) if name in self._roles else None
                 east = self._cols[name]["anchor"] == "e"
                 shift = 0
                 picture = self._images[name](iid) if name in self._images else None
                 if picture is not None and not east:
-                    body.create_image(x0 + pad, mid, image=picture, anchor="w")
+                    body.create_image(x0 + pad, line, image=picture, anchor="w")
                     shift = picture.width() + px(8)
-                note = self._notes[name](iid) if name in self._notes else ""
-                at = mid - px(10) if note else mid
+                lines = notes[name].split("\n") if notes.get(name) else []
+                at = line if spread else mid - px(10) * len(lines)
                 body.create_text(x0 + (w - pad if east else pad + shift), at, anchor="e" if east else "w",
                                  text=self._fit(text, w - 2 * pad - shift, bold), font=font, fill=c(role) if role else colour)
-                if note:
-                    body.create_text(x0 + (w - pad if east else pad + shift), mid + px(10), anchor="e" if east else "w",
-                                     text=self._fit_small(note, w - 2 * pad - shift), font=theme.FONT_CAPTION, fill=c("muted"))
+                room = right - x0 - 2 * pad - shift if name in self._spanning and not east else w - 2 * pad - shift
+                for n, part in enumerate(lines, 1):
+                    body.create_text(x0 + (w - pad if east else pad + shift), at + px(20) * n,
+                                     anchor="e" if east else "w", text=self._fit_small(part, room),
+                                     font=theme.FONT_CAPTION, fill=c("muted"))
         first_f, last_f = self.yview()
         if first_f <= 0.0 and last_f >= 1.0:
             self.ybar.grid_remove()

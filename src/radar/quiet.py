@@ -2,24 +2,34 @@
 
 Dismissing says "seen". The same routine thing comes back the next day, though, and is dismissed again. From an
 alert it can be switched off instead: for the rule it came from and one account or application it is about, until
-a date. What then matches is still judged, kept in the alert history ("logged only") and counted as a step of an
-attack chain - it just does not come up as a reminder.
+a date. What then matches is still judged, kept in the alert history ("logged only") and can be the step a later
+alert follows on from (radar.ties) - it just does not come up as a reminder.
 
-It never hides what is worse: an entry covers findings up to the severity of the alert it was made from. Chains
-and RADAR's own notices cannot be switched off, nor alerts that are about no account in particular.
+It never hides what is worse: an entry covers findings up to the severity of the alert it was made from.
+RADAR's own notices cannot be switched off, nor alerts that are about no account in particular.
+
+An application is its id, not its name: another application - an attacker's, made to look like it - may carry the
+name. An entry made from an alert that names the application's id (linkify.APP_ID_FIELD) keeps quiet only findings
+about that application by that id. One made by the name alone (before 1.0.15) is held to the application by its id
+when the directory holds exactly one of that name; when it holds several, which one was meant is not known and the
+entry keeps quiet no finding that names an application's id (``pin``).
 
 Kept in the settings file (``general.quiet_reminders``), so it can be read and edited there too.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
-from . import timefmt
+from . import linkify, timefmt
+
+log = logging.getLogger(__name__)
 
 KEY = ("general", "quiet_reminders")
 NOTE_FIELD = "Reminder"
+APP_PREFIX = "app:"
 PERIODS = [("for 30 days", 30), ("for 90 days", 90), ("for a year", 365)]
 # conclusions drawn from other alerts (chains.CHAIN_PLUGIN), and RADAR's own notices (alerts.SYSTEM_PLUGIN; not
 # imported: alerts imports this module)
@@ -34,16 +44,26 @@ class Quiet:
     severity: int       # the highest severity it covers
     since: datetime
     title: str = ""     # the alert it was made from
+    #: an application: the service principal ids it is about (none: an account - or an application by its name only)
+    ids: tuple[str, ...] = ()
+    #: made by an application's name alone, and the directory holds several of that name: which one was meant is not
+    #: known - it keeps quiet no finding that names an application's id
+    shared: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"rule": self.rule_id, "subject": self.subject, "until": self.until.isoformat(),
-                "severity": self.severity, "since": self.since.isoformat(), "title": self.title}
+                "severity": self.severity, "since": self.since.isoformat(), "title": self.title,
+                **({"app_ids": list(self.ids)} if self.ids else {}), **({"name_shared": True} if self.shared else {})}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Quiet | None":
         try:
+            ids = d.get("app_ids") or ()
+            ids = str(ids).split(",") if isinstance(ids, str) else ids
             return cls(str(d["rule"]), str(d["subject"]).strip().lower(), _time(d["until"]), int(d.get("severity", 1)),
-                       _time(d.get("since") or d["until"]), str(d.get("title") or ""))
+                       _time(d.get("since") or d["until"]), str(d.get("title") or ""),
+                       tuple(sorted({str(x).strip().lower() for x in ids if str(x).strip()})),
+                       d.get("name_shared") is True)
         except (KeyError, TypeError, ValueError):
             return None  # an entry somebody edited into something else: ignored
 
@@ -57,7 +77,26 @@ def _time(value: Any) -> datetime:
 
 
 def label(subject: str) -> str:
-    return f"the application {subject[4:]}" if subject.startswith("app:") else subject
+    return f"the application {subject[4:]}" if subject.startswith(APP_PREFIX) else subject
+
+
+def _app_ids(subject: str, fields: dict | None) -> tuple[str, ...]:
+    """The ids a finding's fields give the application ``subject`` names - when it is the application of its "App"
+    field (linkify.APP_FIELD). () for an account, and for an application the finding names without its id."""
+    fields = fields or {}
+    if not subject.startswith(APP_PREFIX) \
+            or subject != APP_PREFIX + str(fields.get(linkify.APP_FIELD) or "").strip().lower():
+        return ()
+    return linkify.app_ids(fields)
+
+
+def _covers(q: Quiet, fields: dict | None) -> bool:
+    """An entry made for an application by its id covers a finding about it by the same id(s) only; one made by a
+    name several applications carry, no finding that names the application's id."""
+    ids = _app_ids(q.subject, fields)
+    if q.ids:
+        return bool(ids) and set(ids) <= set(q.ids)
+    return not (q.shared and ids)
 
 
 def _stored(cfg: Any) -> list[Quiet]:
@@ -93,10 +132,12 @@ def choices(alert: Any) -> list[str]:
 
 
 def add(cfg: Any, alert: Any, subject: str, days: float, now: datetime | None = None) -> Quiet:
-    """Switch the alert's rule off for one of the accounts / applications it is about (replaces an earlier entry)."""
+    """Switch the alert's rule off for one of the accounts / applications it is about (replaces an earlier entry).
+    An application the alert names by its id is switched off by that id."""
     now = now or datetime.now(timezone.utc)
     subject = subject.strip().lower()
-    q = Quiet(alert.rule_id, subject, now + timedelta(days=float(days)), int(alert.severity), now, str(alert.title))
+    q = Quiet(alert.rule_id, subject, now + timedelta(days=float(days)), int(alert.severity), now, str(alert.title),
+              _app_ids(subject, getattr(alert, "fields", None)))
     _save(cfg, [x for x in _stored(cfg) if (x.rule_id, x.subject) != (q.rule_id, q.subject)] + [q])
     return q
 
@@ -110,10 +151,56 @@ def remove(cfg: Any, rule_id: str, subject: str) -> bool:
     return True
 
 
-def match(entries: Iterable[Quiet], rule_id: str, subjects: Iterable[str], severity: Any, now: datetime) -> Quiet | None:
-    """The entry that keeps a finding of this rule about these subjects from coming up, if there is one."""
+def match(entries: Iterable[Quiet], rule_id: str, subjects: Iterable[str], severity: Any, now: datetime,
+          fields: dict | None = None) -> Quiet | None:
+    """The entry that keeps a finding of this rule about these subjects from coming up, if there is one. ``fields``:
+    the finding's - an entry made for an application by its id covers only that application by that id."""
     about = {str(s).strip().lower() for s in subjects or []}
     for q in entries or ():
-        if q.rule_id == rule_id and q.subject in about and int(severity) <= q.severity and q.until > now:
+        if q.rule_id == rule_id and q.subject in about and int(severity) <= q.severity and q.until > now \
+                and _covers(q, fields):
             return q
     return None
+
+
+def pin(cfg: Any, findings: Iterable[Any], now: datetime | None = None,
+        named: Callable[[str], Iterable[str]] | None = None) -> list[Quiet]:
+    """An entry made for an application by its name alone (before 1.0.15), once it would keep quiet a finding that
+    names the application's id, asks the directory which applications carry that name now (``named``: their service
+    principal ids; asked once per name and call - the scan):
+
+    - exactly one: the entry is held to it by its id - from then on another application of that name comes up;
+    - several: which one was meant is not known - the entry no longer keeps quiet a finding that names an
+      application's id (it comes up once, and "Don't remind again" on it stores the id); it is held to none;
+    - none, or the directory cannot be asked: nothing changes this time - it keeps working by the name.
+
+    What it decides depends on the directory, not on which finding came first. It never covers more than it did.
+    Returns the entries that changed."""
+    now = now or datetime.now(timezone.utc)
+    if named is None:
+        return []
+    findings = [f for f in findings or () if not getattr(f, "signal", "")]
+    stored = _stored(cfg)
+    asked: dict[str, tuple[str, ...]] = {}
+    changed = []
+    for i, q in enumerate(stored):
+        if q.ids or q.shared or not q.subject.startswith(APP_PREFIX) or q.until <= now:
+            continue
+        seen = next((f for f in findings if _app_ids(q.subject, getattr(f, "fields", None))
+                     and match([q], f.rule_id, f.subjects, f.severity, now)), None)
+        if seen is None:
+            continue
+        name = str(seen.fields.get(linkify.APP_FIELD) or "").strip()
+        if name.lower() not in asked:
+            try:
+                asked[name.lower()] = tuple(sorted({str(x).strip().lower() for x in named(name) if str(x).strip()}))
+            except Exception as exc:  # no connection, no right: by the name, as before - asked again next scan
+                log.info("Which applications are named %r could not be asked: %s", name, exc)
+                asked[name.lower()] = ()
+        ids = asked[name.lower()]
+        if ids:
+            stored[i] = replace(q, ids=ids) if len(ids) == 1 else replace(q, shared=True)
+            changed.append(stored[i])
+    if changed:
+        _save(cfg, stored)
+    return changed

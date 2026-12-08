@@ -16,7 +16,7 @@ def crowd(history):
 
 
 def thing(history, kind, key, alerts=()):
-    return search.thing_view(kind, key, history, directory(), list(alerts), [], NOW, NAMES)
+    return search.thing_view(kind, key, history, directory(), list(alerts), NOW, NAMES)
 
 
 def kinds(view):

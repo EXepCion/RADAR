@@ -129,7 +129,7 @@ def test_tray_menu_layout():
     from radar.tray import Tray
 
     app = SimpleNamespace(
-        alerts=SimpleNamespace(count_active=lambda: 3, count_unseen=lambda: 1), status_line=lambda: "Last scan 12:00",
+        reminder_counts=lambda: (3, 1), status_line=lambda: "Last scan 12:00",
         paused=False, updates=SimpleNamespace(available=None))
     opened = []
     for name in ("show_reminders_from_tray", "show_map", "scan_now", "toggle_pause", "quit", "offer_update"):
@@ -159,3 +159,12 @@ def test_tray_menu_layout():
     app.updates.available = None
     seen = texts(top)
     assert len(seen) == len(set(seen)), "an entry appears twice in the menu"
+
+
+def test_the_state_column_sorts_by_what_needs_a_look_not_by_the_alphabet():
+    from radar.ui.history import state_role
+    from radar.ui.tables import sort_key
+
+    states = ["logged only", "dismissed", "open", "snoozed"]
+    assert sorted(states, key=sort_key) == ["open", "snoozed", "dismissed", "logged only"]
+    assert state_role("open") and state_role("logged only") != state_role("open")

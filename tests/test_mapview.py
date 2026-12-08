@@ -278,6 +278,9 @@ def test_open_map_makes_the_scheduler_read_signins_more_often():
         def interval_seconds(self, pid):
             return 600
 
+        def again(self, pid):
+            return False
+
     class App:
         ATTACK_PLUGIN = "signin_threats"
         MAP_SCAN_SECONDS = 120

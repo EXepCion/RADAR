@@ -138,8 +138,7 @@ def test_the_tray_line_offers_the_update():
     from radar import tray as tray_module
 
     clicked = []
-    alerts = SimpleNamespace(count_active=lambda: 0, count_unseen=lambda: 0)
-    app = SimpleNamespace(alerts=alerts, paused=False, status_line=lambda: "Monitoring",
+    app = SimpleNamespace(reminder_counts=lambda: (0, 0), paused=False, status_line=lambda: "Monitoring",
                           updates=SimpleNamespace(available=Release("99.0.0", updates.RELEASES_PAGE)),
                           offer_update=lambda: clicked.append("offer"), open_update_page=lambda: clicked.append("page"),
                           show_main=lambda *a: None, show_reminders_from_tray=lambda: None, show_map=lambda: None,

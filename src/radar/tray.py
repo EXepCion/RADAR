@@ -66,6 +66,7 @@ class Tray:
     def _setup(self, icon: pystray.Icon) -> None:
         icon.visible = True
         self._ready.set()
+        self.refresh()  # (what was counted before the icon was there: App._count's refresh found no icon to update)
 
     def stop(self) -> None:
         if self.icon:
@@ -130,7 +131,7 @@ class Tray:
         yield Item(f"{APP_DISPLAY_NAME} {buildinfo.full_version()}", None, enabled=False)
         yield Item(a.status_line(), None, enabled=False)
         yield SEP
-        n, unseen = a.alerts.count_active(), a.alerts.count_unseen()
+        n, unseen = a.reminder_counts()   # (rows: one per decision - folded steps are not counted again)
         label = f"Show reminders ({n}" + (f", {unseen} new)" if unseen else ")") if n else "Show reminders"
         yield Item(f"Open {APP_DISPLAY_NAME}", self._act(a.show_main), default=True)  # also: a click on the icon
         yield Item(label, self._act(a.show_reminders_from_tray))

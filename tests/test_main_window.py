@@ -1,4 +1,4 @@
-"""The main window: one place for incidents, attacks, history, reports and the settings."""
+"""The main window: one place for the search, attacks, history, reports and the settings."""
 import logging
 import time
 
@@ -42,7 +42,7 @@ def test_every_page_opens_and_the_old_windows_live_in_it(app, root, caplog):  # 
 
     caplog.set_level(logging.ERROR)
     win = app._open_main()
-    assert isinstance(win, MainWindow) and win.current == "incidents"
+    assert isinstance(win, MainWindow) and win.current == "search"
     for key, _label, _icon in SECTIONS:
         win.show(key)
         settle(root)
@@ -58,9 +58,9 @@ def test_every_page_opens_and_the_old_windows_live_in_it(app, root, caplog):  # 
         assert win.settings_intro.cget("text") == ""                    # (which page it is, the list beside it says)
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
     # the windows of before are pages now: the same objects the app refreshes after every scan
-    assert theme.is_panel(app._incidents.top) and theme.is_panel(app._history.top) and theme.is_panel(app._attacks_win.top)
+    assert theme.is_panel(app._history.top) and theme.is_panel(app._attacks_win.top)
     assert theme.is_panel(app._setup.top) and theme.is_panel(win.sub_object("offices").top)
-    assert app._incidents is win.page("incidents") and app._history is win.page("history")
+    assert app._history is win.page("history")
     # asking again brings the same window to the front, on the page asked for
     assert app._open_main("history") is win and win.current == "history"
     app._refresh_open_windows()                      # (what the app does after a scan: nothing breaks)
@@ -78,7 +78,7 @@ def test_every_page_opens_and_the_old_windows_live_in_it(app, root, caplog):  # 
     # closing the window lets go of the pages
     win.top.destroy()
     settle(root)
-    assert app._history is None and app._incidents is None and not win.exists()
+    assert app._history is None and not win.exists()
 
 
 def test_first_start_opens_on_set_up_and_keeps_the_rest_switched_off(app, root):  # noqa: F811
@@ -102,7 +102,7 @@ def test_first_start_opens_on_set_up_and_keeps_the_rest_switched_off(app, root):
     assert win.account_now() == ("alex", "alex@contoso.com")          # (no name known: the part before the @)
     auth.account, auth.app_name, auth.app_id = real[0], None, None
     win._setup_mode = real[1]
-    for key in ("incidents", "attacks", "history", "reports", "map"):
+    for key in ("search", "attacks", "history", "reports", "map"):
         assert not win.nav.enabled(key)
         assert win.nav.look(key)["text"] == theme.color("disabled")
         win.nav.click(key)                                 # a click on a switched-off entry does nothing
@@ -114,11 +114,11 @@ def test_first_start_opens_on_set_up_and_keeps_the_rest_switched_off(app, root):
     app.cfg.set("general", "setup_done", value=True)
     win.setup_finished()                                   # the connection check passed
     settle(root)
-    assert all(win.nav.enabled(k) for k in ("incidents", "attacks", "history", "reports", "map"))
+    assert all(win.nav.enabled(k) for k in ("search", "attacks", "history", "reports", "map"))
     assert win.settings_title.cget("text") == "Settings" and win.settings_intro.cget("text") == SETUP_DONE
     assert win.status.cget("text") == "Waiting for first scan" and win.sub_nav.enabled("detection")
-    win.show("incidents")
-    assert win.current == "incidents"
+    win.show("history")
+    assert win.current == "history"
 
 
 def test_settings_rows_write_what_they_show(app, root):  # noqa: F811
@@ -158,22 +158,22 @@ def test_settings_rows_write_what_they_show(app, root):  # noqa: F811
     assert win.current_settings == "plugins"
 
 
-def test_the_rail_counts_open_incidents_and_accounts_under_attack(app, root):  # noqa: F811
+def test_the_rail_counts_accounts_under_attack_and_draws_a_count_as_a_pill(app, root):  # noqa: F811
     from radar.ui.main import NavList
 
     app.count_attacked_accounts = lambda hours=72: 4
     win = app._open_main()
     settle(root)
     assert win.nav.badge("attacks") == "4"                 # counted in the background when the window opens
-    assert win.nav.badge("incidents") == ""                # nothing open: no badge at all
-    win.nav.set_badge("incidents", 2)
+    assert win.nav.badge("history") == ""                  # nothing to count: no badge at all
+    win.nav.set_badge("history", 2)
     settle(root)
-    assert win.nav.badge("incidents") == "2"
-    canvas, pill = win.nav.canvas, win.nav.items["incidents"]["pill"]
+    assert win.nav.badge("history") == "2"
+    canvas, pill = win.nav.canvas, win.nav.items["history"]["pill"]
     assert canvas.itemcget(pill, "image")                  # the pill is drawn (a smooth image), on the right of its entry
     assert 0 < canvas.coords(pill)[0] <= canvas.winfo_width()
-    win.nav.set_badge("incidents", 0)
-    assert win.nav.badge("incidents") == ""
+    win.nav.set_badge("history", 0)
+    assert win.nav.badge("history") == ""
     assert not canvas.itemcget(pill, "image")
     app.count_attacked_accounts = lambda hours=72: None    # no sign-in data: the badge stays as it was
     win._attacks_counted = -1e9
@@ -229,7 +229,11 @@ def test_dismissing_a_chain_takes_its_steps_along_when_asked_and_the_report_mark
 
     app.alerts.ingest("signin_threats", [step("g", "distributed_attack", 50, 3), step("p", "password_not_completed", 40, 2),
                                          step("m", "mfa_change", 30, 1)])
-    app._update_chains()
+    # (an attack-chain alert as an earlier version stored it, put back among the reminders)
+    app.alerts.ingest(chains.CHAIN_PLUGIN, [Finding(
+        key="chain|dana@contoso.com", rule_id="attack_chain", severity=Severity.HIGH, score=80,
+        title="Possible attack chain: dana@contoso.com", occurred_at=now - timedelta(days=3), subjects=["dana@contoso.com"],
+        fields={"Account": "dana@contoso.com"}, evidence=[{"Step": k, "Reminder": "active", "_key": k} for k in "gpm"])])
     chain = next(a for a in app.alerts.active() if a.plugin_id == chains.CHAIN_PLUGIN)
     asked = []
     monkeypatch.setattr(type(app), "ask_companions", lambda self, extra, parent=None: asked.append(len(extra)) or True)
@@ -239,7 +243,7 @@ def test_dismissing_a_chain_takes_its_steps_along_when_asked_and_the_report_mark
     report = Finding(key="mfaexposure|w", rule_id="mfa_exposure_report", severity=Severity.LOW, score=35, title="MFA exposure report",
                      occurred_at=now, fields={"Excluded from MFA": "4", "To review": "2"}, signal=correlation.REPORT_SIGNAL)
     assert app.alerts.ingest("signin_threats", [report]) == [] and app.alerts.count_active() == 0   # no reminder ...
-    win = app._open_main("incidents")
+    win = app._open_main("history")
     settle(root)
     win.refresh()
     assert app.report_news() == 1 and win.nav.badge("reports") == "1"      # ... a mark on Reports instead
@@ -327,7 +331,7 @@ def test_coming_back_to_the_attacks_page_tells_it_so(app, root):  # noqa: F811
     page.opened = lambda: calls.append(1)
     win.show("attacks")                        # it is in view already
     assert calls == []
-    win.show("incidents")
+    win.show("history")
     win.show("attacks")
     assert calls == [1]
 
@@ -425,7 +429,7 @@ def test_the_search_button_always_leads_to_the_search_field(app, root):  # noqa:
     win._nav_chosen("search")                        # the click
     settle(root)
     assert focused == [1] and page.path == [] and page.stack.winfo_children()[-1] is page.find
-    win.show("incidents")
+    win.show("history")
     win._nav_chosen("search")                        # ... and from another section
     assert focused == [1, 1] and page.stack.winfo_children()[-1] is page.find
 

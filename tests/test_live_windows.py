@@ -1,11 +1,13 @@
-"""No window keeps showing what was true when it was opened: details, incidents and history follow every change."""
+"""No window keeps showing what was true when it was opened: details and history follow every change."""
+import contextlib
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from test_ui import FakeApp, root  # noqa: F401  (the Tk fixture)
 
 from radar.app import App
-from radar.plugin_api import Finding, Severity
+from radar.plugin_api import Finding, ProofKey, Severity
 
 NOW = datetime.now(timezone.utc)
 
@@ -50,7 +52,7 @@ def test_open_alert_details_follow_the_stored_alert(root):  # noqa: F811
         assert "this alert changed while the window was open" in win.status.text
         assert reminders.refresh_details() == 0                            # up to date: not drawn again
 
-        # dismissed somewhere else (the incident window, the reminder list): the details show it
+        # dismissed somewhere else (the reminder list, another alert's window): the details show it
         app.alerts.dismiss([alert.id])
         assert reminders.refresh_details() == 1
         assert win.alert.status == "dismissed"
@@ -65,20 +67,25 @@ def test_open_alert_details_follow_the_stored_alert(root):  # noqa: F811
         root.update()
 
 
-def test_details_show_a_new_incident_as_soon_as_another_alert_joins(root):  # noqa: F811
+def test_details_show_what_followed_as_soon_as_a_later_step_comes_in(root):  # noqa: F811
     from radar.ui.details import DetailsWindow
 
+    session = ProofKey("session", "6b1d2f30-4c5e-4a7b-9d8c-0000000000f2", None, False, "sign-in")
     app = FakeApp()
-    app.incident_of = lambda a: App.incident_of(app, a)
-    app.alerts.ingest("signin_threats", [finding(key="first")])
+    first = finding(key="first", rule="password_not_completed", score=50)
+    first.keys = [session]
+    app.alerts.ingest("signin_threats", [first])
     alert = app.alerts.active()[0]
     win = DetailsWindow(root, app, alert, on_dismiss=lambda a: None)
     try:
         root.update()
-        assert "Part of an incident" not in win.info.get("1.0", "end")
-        app.alerts.ingest("signin_threats", [finding(key="second", rule="legacy_auth", score=30, days_ago=0.5)])
-        assert win.update_alert(app.alerts.get(alert.id))   # the alert itself is unchanged - what it belongs to is not
-        assert "Part of an incident" in win.info.get("1.0", "end")
+        assert "What followed" not in win.info.get("1.0", "end")
+        later = finding(key="second", rule="aitm_replay", score=80, days_ago=0.5)
+        later.keys, later.evidence = [session], []           # (another sign-in in that session)
+        app.alerts.ingest("signin_threats", [later])
+        assert win.update_alert(app.alerts.get(alert.id))   # the alert itself is unchanged - its story is not
+        text = win.info.get("1.0", "end")
+        assert "What followed" in text and "aitm_replay: anna@contoso.com" in text
     finally:
         win.top.destroy()
 
@@ -87,22 +94,25 @@ def test_every_change_reaches_every_open_window():
     """After a scan - with or without a new reminder - and after any change made in a window."""
     calls = []
     win = SimpleNamespace(exists=lambda: True, refresh=lambda: calls.append("window"))
-    app = SimpleNamespace(_history=win, _incidents=win, tray=None, ui_call=lambda fn, *a: fn(*a),
+    app = SimpleNamespace(_history=win, tray=None, ui_call=lambda fn, *a: fn(*a),
                           reminders=SimpleNamespace(visible=False, refresh_details=lambda: calls.append("details"),
                                                     show=lambda attention: calls.append("reminders")),
-                          alerts=SimpleNamespace(ingest=lambda plugin, findings, level, quiet=(): findings),
+                          alerts=SimpleNamespace(ingest=lambda plugin, findings, level, quiet=(): findings,
+                                                 _lock=threading.RLock()),
+                          store=SimpleNamespace(transaction=contextlib.nullcontext),  # (a delivery: stored whole)
                               quiet_entries=lambda: [],
-                          min_severity=lambda: Severity.LOW, _update_chains=lambda: [])
+                          min_severity=lambda: Severity.LOW,
+                          cfg=SimpleNamespace(get=lambda *path, default=None: default))
     for name in ("_refresh_open_windows", "_refresh_history_if_open", "_refresh_reminders_if_visible", "_refresh_tray"):
         setattr(app, name, getattr(App, name).__get__(app))
     App.deliver(app, "p", [SimpleNamespace(title="new")])          # a new reminder pops up
-    assert calls == ["reminders", "window", "window", "details"]
+    assert calls == ["reminders", "window", "details"]
     calls.clear()
     App.deliver(app, "p", [])                                       # a scan that only updated what was there
-    assert calls == ["window", "window", "details"]
+    assert calls == ["window", "details"]
     calls.clear()
     App.on_alerts_changed(app)                                      # dismissed / seen / reactivated in some window
-    assert calls == ["window", "window", "details"]
+    assert calls == ["window", "details"]
 
 
 def test_cards_stand_side_by_side_when_there_is_room_and_one_below_the_other_when_not(root):  # noqa: F811

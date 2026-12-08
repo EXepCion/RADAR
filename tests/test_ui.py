@@ -22,7 +22,7 @@ class FakeApp:
         return "test"
 
     def dismiss_alerts(self, ids, parent=None):
-        ids = list(ids)
+        ids = [getattr(i, "id", i) for i in ids]   # (ids, or the alerts as a window showed them)
         self.alerts.dismiss(ids)
         return ids
 

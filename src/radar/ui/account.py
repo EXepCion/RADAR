@@ -271,7 +271,8 @@ class AccountPage:
                                  bd=0, anchor="w", justify="left", wraplength=px(LEFT - 170))]
         parts[-1].pack(fill="x")
         if line:
-            parts.append(tk.Label(text, text=line, font=theme.FONT_CAPTION, background=c("card"), foreground=c("muted"), bd=0, anchor="w"))
+            parts.append(tk.Label(text, text=line, font=theme.FONT_CAPTION, background=c("card"), foreground=c("muted"), bd=0, anchor="w",
+                                  justify="left", wraplength=px(LEFT - 170)))
             parts[-1].pack(fill="x")
         if on_click:   # what can be clicked answers to the pointer: its text and its arrow turn to the link colour
             words, tip = parts[-2 if line else -1], next((w for w in parts if isinstance(w, tk.Label) and w.cget("text") == "›"), None)
@@ -355,20 +356,19 @@ class AccountPage:
                 underline_on_hover(more)
                 self.more_facts = more
 
-        # ---- what is open: the incident first, then its alerts, each with a dot of its level
-        open_n = len(view.incidents) + len(view.open_alerts)
-        sub = " · ".join(p for p in (finder._plural(len(view.incidents), "incident") if view.incidents else "",
-                                          finder._plural(len(view.open_alerts), "open alert") if view.open_alerts else "") if p)
+        # ---- what is open: its alerts, each with a dot of its level - and, under one that follows on from an earlier
+        # step, the line the reminders show under it
+        open_n = len(view.open_alerts)
+        sub = finder._plural(open_n, "open alert") if open_n else ""
         now_card = self._card("Right now", sub or "nothing open", quiet=not open_n)
-        for incident in view.incidents:
-            # (as the alert's window names it: its title - what weighs in it stands in the incident's own window)
-            still, total = len(incident.open_alerts), len(incident.reminders)
-            self._row(now_card, incident.title, f"Incident · {still} of {finder._plural(total, 'alert')} open",
-                      "High" if incident.risk >= 70 else "Incident", "error", lambda i=incident: app.open_incident(i.id), bold=True, dot="error")
+        follows = getattr(view, "follows", None) or {}
         for alert in view.open_alerts:
             role = LEVEL_ROLE.get(alert.severity.label.lower(), "muted")
-            self._row(now_card, alert.title, "Alert · " + timefmt.stamp(alert.occurred_at or alert.last_seen),
-                      f"{alert.severity.label} · {alert.score}", role, lambda a=alert: app.open_alert(a), dot=role)
+            line = "Alert · " + timefmt.stamp(alert.occurred_at or alert.last_seen)
+            if follows.get(alert.id):
+                line += "\n" + follows[alert.id]
+            self._row(now_card, alert.title, line, f"{alert.severity.label} · {alert.score}", role,
+                      lambda a=alert: app.open_alert(a), dot=role)
         if view.earlier_alerts:
             earlier = tk.Label(now_card, text=f"Before: {finder._plural(view.earlier_alerts, 'alert')}, closed or logged only · show in the timeline",
                                font=theme.FONT_CAPTION, background=c("card"), foreground=c("link"), bd=0, cursor="hand2", anchor="w")

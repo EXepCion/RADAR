@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ... import account_events, correlation, entra, timefmt
+from ...plugin_api import OperationCancelled
 from .models import graph_time, parse_time
 
 log = logging.getLogger(__name__)
@@ -195,8 +196,14 @@ class AccountDirectory:
         self.synced_at = synced_at
         self.exclusion_groups = exclusion_groups or {}
         self.policies = policies or []
-        self.breakglass_groups = breakglass_groups or []  # groups that were resolved in this snapshot
+        self.breakglass_groups = breakglass_groups or []  # groups that were asked for in this snapshot
         self.licenses_synced = True  # False for a copy saved before licences were read (-> read again)
+        # what could not be read, in words -> whether it is so for good (a group that does not exist); the words before
+        # the first " (" name the thing (the same thing is the same problem, whatever went wrong this time). Only that
+        # part is read again by the next scan (read_missing), the rest of the copy at its time
+        self.unread: dict[str, bool] = {}
+        self.exclusions_read = True  # False: the MFA exclusions (Conditional Access) are to be read again
+        self.breakglass_unread: list[str] = []  # break-glass groups asked for that could not be read (read again)
 
     def get(self, user_id: str) -> AccountInfo | None:
         return self.accounts.get(user_id or "")
@@ -252,6 +259,10 @@ class AccountDirectory:
                         parse_time(data["synced_at"]) if data.get("synced_at") else None,
                         data.get("exclusion_groups", {}), data.get("policies", []), data.get("breakglass_groups", []))
         directory.licenses_synced = bool(data.get("licenses_synced"))
+        unread = data.get("unread")
+        directory.unread = {str(k): bool(v) for k, v in unread.items()} if isinstance(unread, dict) else {}
+        directory.exclusions_read = data.get("exclusions_read") is not False
+        directory.breakglass_unread = [str(g) for g in data.get("breakglass_unread") or []]
         since = data.get("since_sync")
         for user_id, known in (since.items() if isinstance(since, dict) else ()):
             acct = directory.accounts.get(user_id)
@@ -282,7 +293,8 @@ class AccountDirectory:
         tmp.write_text(json.dumps({
             "synced_at": self.synced_at.isoformat() if self.synced_at else None,
             "exclusion_groups": self.exclusion_groups, "policies": self.policies,
-            "breakglass_groups": self.breakglass_groups, "licenses_synced": True,
+            "breakglass_groups": self.breakglass_groups, "licenses_synced": True, "unread": self.unread,
+            "exclusions_read": self.exclusions_read, "breakglass_unread": self.breakglass_unread,
             "accounts": rows, "since_sync": since,
         }), encoding="utf-8")
         for attempt in range(8):
@@ -331,6 +343,61 @@ def sync_directory(graph, now: datetime, breakglass_groups: list[str] | None = N
     except Exception:
         log.warning("MFA registration details not readable", exc_info=True)
 
+    role_names, role_members = _read_roles(graph, accounts)
+
+    try:  # PIM eligibilities need RoleEligibilitySchedule.Read.Directory: use 30 days of activations instead
+        since = graph_time(now - timedelta(days=30))
+        for audit in graph.get_all("/v1.0/auditLogs/directoryAudits", {
+                "$filter": f"activityDateTime ge {since} and "
+                           f"activityDisplayName eq 'Add member to role completed (PIM activation)'"}):
+            user = (audit.get("initiatedBy") or {}).get("user") or {}
+            acct = accounts.get(user.get("id"))
+            role = next((t.get("displayName") for t in audit.get("targetResources") or []
+                         if str(t.get("type", "")).lower() == "role" and t.get("displayName")), None)
+            if acct and role and role not in acct.pim_roles:
+                acct.pim_roles.append(role)
+    except Exception:
+        log.warning("PIM activations not readable", exc_info=True)
+
+    unread: dict[str, bool] = {}  # (AccountDirectory.unread)
+    exclusions = _read_exclusions(graph, unread)
+    found = exclusions or _no_exclusions()
+    _apply_exclusions(accounts, found, role_names, role_members)
+    resolved = _read_breakglass(graph, accounts, breakglass_groups or [], unread)
+    log.info("Account directory synced: %d accounts, %d excluded from MFA, %d without any MFA method, %d with admin "
+             "roles, %d break-glass", len(accounts), sum(1 for a in accounts.values() if a.mfa_excluded),
+             sum(1 for a in accounts.values() if a.mfa_gap),
+             sum(1 for a in accounts.values() if a.roles or a.pim_roles), sum(1 for a in accounts.values() if a.breakglass))
+    directory = AccountDirectory(accounts, now, found["groups"], found["policies"], list(breakglass_groups or []))
+    directory.unread = unread
+    directory.exclusions_read = exclusions is not None and not exclusions["unread_groups"]
+    directory.breakglass_unread = [g for g in breakglass_groups or [] if g not in resolved]
+    return directory
+
+
+def read_missing(graph, directory: AccountDirectory) -> bool:
+    """Read again only what the copy could not read - the MFA exclusions, break-glass groups - and put it into the
+    copy; the rest is read again at its time (account_sync_hours). False: nothing was missing."""
+    if directory.exclusions_read and not directory.breakglass_unread:
+        directory.unread = {}
+        return False
+    unread: dict[str, bool] = {}
+    if not directory.exclusions_read:
+        exclusions = _read_exclusions(graph, unread)
+        if exclusions is not None:
+            role_names, role_members = _read_roles(graph, {}) if exclusions["roles"] else ({}, {})
+            _apply_exclusions(directory.accounts, exclusions, role_names, role_members)
+            directory.exclusion_groups, directory.policies = exclusions["groups"], exclusions["policies"]
+            directory.exclusions_read = not exclusions["unread_groups"]
+    resolved = _read_breakglass(graph, directory.accounts, directory.breakglass_unread, unread)
+    directory.breakglass_unread = [g for g in directory.breakglass_unread if g not in resolved]
+    directory.unread = unread
+    return True
+
+
+def _read_roles(graph, accounts: dict[str, AccountInfo]) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Role names (by id and by template id) and who holds which role; each role is noted on its holder in
+    ``accounts``."""
     role_names: dict[str, str] = {}
     try:
         for d in graph.get_all("/v1.0/roleManagement/directory/roleDefinitions", {"$select": "id,displayName,templateId"}):
@@ -347,22 +414,42 @@ def sync_directory(graph, now: datetime, breakglass_groups: list[str] | None = N
     except Exception:
         log.warning("Directory role assignments not readable", exc_info=True)
         role_members = {}
+    return role_names, role_members
 
-    try:  # PIM eligibilities need RoleEligibilitySchedule.Read.Directory: use 30 days of activations instead
-        since = graph_time(now - timedelta(days=30))
-        for audit in graph.get_all("/v1.0/auditLogs/directoryAudits", {
-                "$filter": f"activityDateTime ge {since} and "
-                           f"activityDisplayName eq 'Add member to role completed (PIM activation)'"}):
-            user = (audit.get("initiatedBy") or {}).get("user") or {}
-            acct = accounts.get(user.get("id"))
-            role = next((t.get("displayName") for t in audit.get("targetResources") or []
-                         if str(t.get("type", "")).lower() == "role" and t.get("displayName")), None)
-            if acct and role and role not in acct.pim_roles:
-                acct.pim_roles.append(role)
-    except Exception:
-        log.warning("PIM activations not readable", exc_info=True)
 
-    exclusions = entra.mfa_exclusions(graph)
+def _no_exclusions() -> dict[str, Any]:
+    return {"policies": [], "groups": {}, "users": {}, "roles": {}, "phishing_resistant_users": [], "unread_groups": {}}
+
+
+def _read_exclusions(graph, unread: dict[str, bool]) -> dict[str, Any] | None:
+    """entra.mfa_exclusions, with what of it could not be read noted in ``unread``. None: not readable now (read again
+    by the next scan). Not allowed (403) is no failure: Policy.Read.All is optional - the connection check says so,
+    not every scan - and the accounts are read without the exclusions."""
+    try:
+        exclusions = entra.mfa_exclusions(graph)
+    except OperationCancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status", None) == 403:
+            log.info("Conditional Access policies not readable (no permission): accounts read without MFA exclusions")
+            return _no_exclusions()
+        log.warning("Conditional Access policies not readable: accounts read without MFA exclusions", exc_info=True)
+        unread[f"the Conditional Access policies ({_why(exc)}; accounts excluded from MFA are not marked as such)"] = False
+        return None
+    for gid, exc in exclusions["unread_groups"].items():
+        if _gone(exc):
+            unread[f"the group {gid} excluded from MFA (it does not exist: a Conditional Access policy still excludes "
+                   f"a deleted group)"] = True
+        else:
+            unread[f"the group {gid} excluded from MFA ({_why(exc)}; its members are not marked as excluded from "
+                   f"MFA)"] = False
+    return exclusions
+
+
+def _apply_exclusions(accounts: dict[str, AccountInfo], exclusions: dict[str, Any], role_names: dict[str, str],
+                      role_members: dict[str, list[str]]) -> None:
+    for acct in accounts.values():  # (read again into a copy: what it said before goes)
+        acct.mfa_excluded, acct.phishing_resistant = [], False
     for uid, reasons in exclusions["users"].items():
         if uid in accounts:
             accounts[uid].mfa_excluded = sorted(set(reasons))
@@ -374,15 +461,39 @@ def sync_directory(graph, now: datetime, breakglass_groups: list[str] | None = N
     for uid in exclusions["phishing_resistant_users"]:
         if uid in accounts:
             accounts[uid].phishing_resistant = True
-    for gid in breakglass_groups or []:
+
+
+def _read_breakglass(graph, accounts: dict[str, AccountInfo], groups: list[str], unread: dict[str, bool]) -> list[str]:
+    """Marks the members of the break-glass groups; returns the groups that were read (the others are noted in
+    ``unread`` and read again by the next scan)."""
+    resolved: list[str] = []
+    for gid in groups:
         try:
-            for uid in entra.group_user_ids(graph, gid):
-                if uid in accounts:
-                    accounts[uid].breakglass = True
-        except Exception:
+            members = entra.group_user_ids(graph, gid)
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a wrong id, a deleted group, throttling
             log.warning("Break-glass group %s not readable", gid, exc_info=True)
-    log.info("Account directory synced: %d accounts, %d excluded from MFA, %d without any MFA method, %d with admin "
-             "roles, %d break-glass", len(accounts), sum(1 for a in accounts.values() if a.mfa_excluded),
-             sum(1 for a in accounts.values() if a.mfa_gap),
-             sum(1 for a in accounts.values() if a.roles or a.pim_roles), sum(1 for a in accounts.values() if a.breakglass))
-    return AccountDirectory(accounts, now, exclusions["groups"], exclusions["policies"], list(breakglass_groups or []))
+            if _gone(exc):
+                unread[f"the break-glass group {gid} (it does not exist - check its id in the settings; no sign-in is "
+                       f"judged as break-glass by it)"] = True
+            else:
+                unread[f"the break-glass group {gid} ({_why(exc)}; sign-ins of its members are not judged as "
+                       f"break-glass)"] = False
+            continue
+        resolved.append(gid)
+        for uid in members:
+            if uid in accounts:
+                accounts[uid].breakglass = True
+    return resolved
+
+
+def _gone(exc: BaseException) -> bool:
+    """Graph says there is no such group (404: deleted, or a wrong id; 400: not an id at all) - that does not heal by
+    itself."""
+    return getattr(exc, "status", None) in (400, 404)
+
+
+def _why(exc: BaseException) -> str:
+    """What went wrong, in one short line (no full stop: it stands inside a sentence)."""
+    return (str(exc).splitlines()[0][:120] if str(exc) else type(exc).__name__).rstrip(" .")

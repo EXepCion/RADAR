@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from .plugin_api import OperationCancelled
+
 log = logging.getLogger(__name__)
 
 PHISHING_RESISTANT_STRENGTH = "00000000-0000-0000-0000-000000000004"  # built-in "Phishing-resistant MFA"
@@ -95,15 +97,31 @@ def mfa_exclusions(graph, resolve_members: bool = True) -> dict[str, Any]:
     """Exclusions from enforced MFA policies that otherwise apply to *all* users (= real MFA exposure).
 
     Returns {"policies": [...], "groups": {gid: {"name", "policies"}}, "users": {uid: [reason, ...]},
-             "roles": {role_template_id: [policy, ...]}, "phishing_resistant_users": [uid, ...]}.
+             "roles": {role_template_id: [policy, ...]}, "phishing_resistant_users": [uid, ...],
+             "unread_groups": {gid: error}} - excluded groups whose members could not be read, with the error (the
+    others are read all the same).
     """
     policies = mfa_policies(graph)
     result: dict[str, Any] = {"policies": [p["name"] for p in policies], "groups": {}, "users": {}, "roles": {},
-                              "phishing_resistant_users": []}
+                              "phishing_resistant_users": [], "unread_groups": {}}
+    why: dict[str, Exception] = {}  # group -> why its members could not be read
+
+    def members(gid: str) -> list[str]:
+        """A group's users ([] when they cannot be read - deleted, throttled: the other groups are read all the same)."""
+        why.pop(gid, None)
+        try:
+            return group_user_ids(graph, gid)
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Members of group %s not readable", gid, exc_info=True)
+            why[gid] = exc
+            return []
+
     for p in policies:
         if p["phishing_resistant"] and resolve_members:
             for gid in p["include_groups"]:
-                result["phishing_resistant_users"].extend(group_user_ids(graph, gid))
+                result["phishing_resistant_users"].extend(members(gid))  # (not read: nobody credited, logged)
         if not p["all_users"]:
             continue
         for uid in p["exclude_users"]:
@@ -112,8 +130,10 @@ def mfa_exclusions(graph, resolve_members: bool = True) -> dict[str, Any]:
             entry = result["groups"].setdefault(gid, {"name": group_name(graph, gid), "policies": []})
             entry["policies"].append(p["name"])
             if resolve_members:
-                for uid in group_user_ids(graph, gid):
+                for uid in members(gid):
                     result["users"].setdefault(uid, []).append(f"{p['name']} (group {entry['name']})")
+                if gid in why:
+                    result["unread_groups"][gid] = why[gid]
         for role in p["exclude_roles"]:
             result["roles"].setdefault(role, []).append(p["name"])
     return result

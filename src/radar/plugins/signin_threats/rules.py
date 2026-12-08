@@ -6,7 +6,10 @@ explains its verdict; pure volume patterns (spray, brute force, MFA fatigue) use
 from __future__ import annotations
 
 from ... import linkify, timefmt
+import bisect
+import dataclasses
 import fnmatch
+import functools
 import ipaddress
 import math
 from collections import Counter, defaultdict
@@ -17,7 +20,7 @@ from typing import Any, Callable, Iterable
 from ...correlation import REPORT_SIGNAL, SECURE_FIELD
 from ...plugin_api import Finding, Rule, Severity
 from . import indicators, netintel, registrations
-from .history import SignInHistory
+from .history import AccountProfile, CountryTimes, SignInHistory
 from .models import (CHANGE_KINDS, NEW_MFA, NOT_ACCOUNT_CHANGES, REPORT_KIND, ROLE_KIND, AccountChange,  # noqa: F401
                      SignIn, os_family, parse_time)  # (os_family re-exported)
 from .accounts import AccountDirectory  # noqa: F401  (type of RuleContext.accounts)
@@ -96,7 +99,8 @@ class UserMatcher:
 
 
 class _Without:
-    """The sign-in history without some sign-ins: the rules do not see them, whatever they ask for."""
+    """The sign-in history without some sign-ins: the rules do not see them, whatever they ask for. (Everything else -
+    the time limit of a check, ``timed_out``, ``check_time`` - is the history's own.)"""
 
     def __init__(self, history: SignInHistory, ids: frozenset[str]):
         self._history, self._ids = history, ids
@@ -123,6 +127,9 @@ class _Without:
                     and (s.interactive or not interactive_only):
                 found[s.country] -= 1
         return +found  # (what is left with a count)
+
+    def country_times(self, user_id: str) -> CountryTimes:
+        return self._history.country_times(user_id, [s for s in self._hidden() if s.user_id == user_id])
 
     def previous_geo_success(self, user_id: str, before: datetime, after: datetime, exclude_id: str,
                              interactive_only: bool) -> SignIn | None:
@@ -174,6 +181,49 @@ class RuleContext:
     # a re-run of the rules over the stored history (plugin.reevaluate): its "new" is everything of the last hours,
     # not what was read late - the rules keep to their own windows (see window_start)
     rerun: bool = False
+    _sessions: dict = field(default_factory=dict)  # session id -> (from, to, its sign-ins, their times): session_signins
+    _session_spans: dict | None = None
+    _countries: dict = field(default_factory=dict)  # user id -> when it was in which country (see countries)
+    _profiles: dict = field(default_factory=dict)  # user id -> its 30-day profile (see profile)
+
+    def check_time(self) -> None:
+        """Raise TimeLimit when the time the running check has is up (SignInHistory.time_limit) - for a long loop in
+        Python that asks the history nothing for a while."""
+        self.history.check_time()
+
+    def forget_reads(self) -> None:
+        """Forget what was read once for this run of the rules (the fields above whose names begin with "_"). A check
+        that was stopped half-way - its time ran out, it crashed - may have left one of them half-filled, and the
+        checks after it would take that for all there is: they read it again, whole."""
+        for f in dataclasses.fields(self):
+            if f.name.startswith("_"):
+                setattr(self, f.name, f.default if f.default_factory is dataclasses.MISSING else f.default_factory())
+
+    def session_signins(self, session_id: str, start: datetime, end: datetime) -> list[SignIn]:
+        """The session's successful sign-ins between two times, oldest first - what
+        ``history.query(start, end, session_id=..., success=True)`` gives, but read once for a run of the rules: a
+        session has thousands of background sign-ins a day, and after days off thousands of them are new at once.
+        The first read takes the day before the session's first new sign-in up to a quarter of an hour after its
+        last one; a call that reaches beyond what was read reads again, wider."""
+        have = self._sessions.get(session_id)
+        if have is None or start < have[0] or end > have[1]:
+            if self._session_spans is None:  # each session's first and last new sign-in, worked out once
+                spans: dict[str, tuple[datetime, datetime]] = {}
+                for s in self.new:
+                    if s.session_id:
+                        first, last = spans.get(s.session_id, (s.created, s.created))
+                        spans[s.session_id] = (min(first, s.created), max(last, s.created))
+                self._session_spans = spans
+            lo, hi = start, end
+            if have is not None:
+                lo, hi = min(lo, have[0]), max(hi, have[1])
+            elif session_id in self._session_spans:
+                first, last = self._session_spans[session_id]
+                lo, hi = min(lo, first - timedelta(hours=24)), max(hi, last + timedelta(minutes=15))
+            rows = self.history.query(lo, hi, session_id=session_id, success=True)
+            have = self._sessions[session_id] = (lo, hi, rows, [r.created for r in rows])
+        _lo, _hi, rows, times = have
+        return rows[bisect.bisect_left(times, start):bisect.bisect_right(times, end)]
 
     @classmethod
     def build(cls, new: list[SignIn], history: SignInHistory, settings: dict, now: datetime,
@@ -232,23 +282,25 @@ class RuleContext:
         return self._hostile
 
     def hostile(self, s: SignIn) -> "indicators.Indicator | None":
-        """The strongest indicator that counts against this sign-in: its address was used in an attack - on another
-        account, or on this one before this sign-in (never the sign-ins the indicator was derived from)."""
+        """The strongest indicator that counts against this sign-in: its address was proved an attacker's before this
+        sign-in, on whatever account - whatever scan judged which (never the sign-ins it was proved with: its time is
+        that of the latest of them)."""
         if not s.ip or self.trusted(s):
             return None
-        hits = [i for i in self.hostile_index().get(s.ip, ()) if i.user_id != s.user_id or s.created > i.when]
+        hits = [i for i in self.hostile_index().get(s.ip, ()) if s.created > i.when]
         return max(hits, key=lambda i: (i.points, i.when), default=None)
 
     def hostile_network(self, s: SignIn) -> "indicators.Indicator | None":
         """The mark of a network that only guesses passwords here (indicators.derive_networks), if this sign-in
-        came from one."""
+        came from one after that was proved."""
         if self._hostile_nets is None:
             self._hostile_nets = {}
             if indicators.settings(self)[0]:
                 for ind in self.history.indicators(self.now):
                     if ind.kind == indicators.NETWORK:
                         self._hostile_nets[ind.value] = ind
-        return self._hostile_nets.get(str(s.asn)) if s.asn and not self.trusted(s) else None
+        mark = self._hostile_nets.get(str(s.asn)) if s.asn and not self.trusted(s) else None
+        return mark if mark is not None and s.created > mark.when else None
 
     def rule_on(self, rule_id: str) -> bool:
         return self.enabled_rules is None or rule_id in self.enabled_rules
@@ -311,14 +363,27 @@ class RuleContext:
 
     def countries(self, user_id: str, before: datetime, interactive_only: bool) -> Counter:
         """The countries the account signed in from before ``before``, and how often (SignInHistory.user_countries) -
-        not counting what was done on machines whose place is not the person's (``machine``)."""
-        found = self.history.user_countries(user_id, before, interactive_only)
+        not counting what was done on machines whose place is not the person's (``machine``). The account's sign-ins are
+        read once per run of the rules (history.country_times) and counted for each time asked: new_country asks for
+        every sign-in it judges, and after days off thousands of an account's sign-ins are new at once."""
+        known = self._countries.get(user_id)
+        if known is None:
+            known = self._countries[user_id] = self.history.country_times(user_id)
+        found = known.before(before, interactive_only)
         found.subtract(self.machines.signins(user_id, before, interactive_only))
         return +found  # (what is left with a count)
 
+    def profile(self, user_id: str) -> AccountProfile:
+        """The account's 30-day profile (devices, networks, addresses, clients ... and since when), read once per run of
+        the rules (history.account_profile): the assessor and the rules ask it for every sign-in they judge."""
+        known = self._profiles.get(user_id)
+        if known is None:
+            known = self._profiles[user_id] = self.history.account_profile(user_id)
+        return known
+
     def profile_countries(self, user_id: str, before: datetime) -> set[str]:
         """The countries of all the account's successful sign-ins (the 30-day profile), the same way."""
-        return self.history.user_profile(user_id, "country", before) - self.machines.countries(user_id, before)
+        return self.profile(user_id).values("country", before) - self.machines.countries(user_id, before)
 
     def first_in_country(self, user_id: str, country: str) -> datetime | None:
         """When the account was first in a country, the same way (None: never)."""
@@ -397,18 +462,20 @@ def _own_place(rc: RuleContext, s: SignIn, before: datetime | None = None) -> st
 def _foreign_to_user(rc: RuleContext, s: SignIn, networks: bool = True) -> bool:
     """Not the user's own surroundings: no office network, no device, network or address the account used before.
     ``networks=False``: a network the account uses is not its surroundings by itself - an attacker can rent an
-    address with the person's own provider; only an office, a device or an address of its own count (_own_place)."""
-    h = rc.history
+    address with the person's own provider; only an office, a device or an address of its own count (_own_place).
+    (What costs least is asked first - an address it used is the common case: whether a device is the account's own
+    takes looking at what vouches for each of its devices.)"""
     if rc.trusted(s):
         return False
+    if networks:
+        known_ips = rc.profile(s.user_id).values("ip", s.created)
+        if s.ip in known_ips or _ip_net(s.ip) in {_ip_net(i) for i in known_ips}:
+            return False
     if rc.assessor.known_device(s):
         return False
     if not networks:
         return not _own_place(rc, s)
-    if s.asn and s.asn in rc.assessor.asns(s):
-        return False
-    known_ips = h.user_profile(s.user_id, "ip", s.created)
-    return not (s.ip in known_ips or _ip_net(s.ip) in {_ip_net(i) for i in known_ips})
+    return not (s.asn and s.asn in rc.assessor.asns(s))
 
 
 def _day(dt: datetime) -> str:
@@ -426,6 +493,7 @@ def _evidence(signins: Iterable[SignIn]) -> list[dict[str, str]]:
     return rows
 
 
+@functools.lru_cache(maxsize=1 << 16)  # (asked for every sign-in a check goes through, of a few thousand addresses)
 def _ip_net(ip: str) -> str:
     """IPv6 -> its /64 (privacy addresses rotate inside the user's own prefix); IPv4 stays as is."""
     try:
@@ -914,7 +982,7 @@ def _guessed(rc: RuleContext, user_id: str, rows: list[SignIn], begin: datetime,
     """An account's sign-ins (of ``rows``) from ``begin`` to ``end``, the networks that are its own then - used before
     ``begin``, or where its own devices sign in meanwhile - and the wrong passwords from anywhere else."""
     attempts = [s for s in rows if begin <= s.created <= end]
-    familiar = rc.history.user_asns(user_id, begin) | {s.asn for s in attempts if s.success and s.asn and s.device_id}
+    familiar = rc.profile(user_id).asns(begin) | {s.asn for s in attempts if s.success and s.asn and s.device_id}
     failures = [s for s in attempts if not s.success and not rc.trusted(s) and (s.asn not in familiar or not s.asn)
                 and s.error_code in FAILED_PASSWORD_CODES]
     return attempts, familiar, failures
@@ -943,22 +1011,32 @@ def distributed_attack(rc: RuleContext, merge: bool = True) -> list[Finding]:
     # Wrong passwords read late (after days off) are judged with the window before them, as on time: the rule looks
     # back from there too - each episode by itself, so attempts days apart are not added up (_judged_windows)
     since = rc.window_start(window, reach=window)
-    targeted = rc.history.candidates(since, rc.now, FAILED_PASSWORD_CODES, "user_id", min_ips)  # cheap pre-filter
+    # cheap pre-filter: no episode without min_failures wrong passwords from min_ips addresses in that time
+    targeted = rc.history.candidates(since, rc.now, FAILED_PASSWORD_CODES, "user_id", min_failures, min_ips=min_ips)
     scope: dict[str, dict[str, str]] = defaultdict(dict)  # week -> account -> name: what that week's attack targets
     targets: list[_Target] = []
     episodes = []
     for user_id in targeted:
+        rc.check_time()
         acct = rc.accounts.get(user_id) if rc.accounts else None
         if acct and acct.mfa_excluded and rc.rule_on("mfa_exempt_watch"):
             continue  # stricter thresholds for password-only accounts in mfa_exempt_watch
-        rows = rc.keep(rc.history.query(since, rc.now, user_id=user_id))
-        known = rc.history.user_asns(user_id, since)  # (known then, known in every window: _guessed counts no more)
-        pool = [s for s in rows if s.error_code in FAILED_PASSWORD_CODES and not rc.trusted(s)
-                and (not s.asn or s.asn not in known)]
-        episodes += [(user_id, acct, rows, *span) for span in _judged_windows(
-            rc, window, since, users.get(user_id, ()), lambda begin, end: _guessed(rc, user_id, rows, begin, end)[2],
+        known = rc.profile(user_id).asns(since)  # (known then, known in every window: _guessed counts no more)
+        # its wrong passwords first: all else the account did (thousands of background sign-ins) is read only for a
+        # window that holds enough of them
+        pool = [s for s in rc.keep(rc.history.query(since, rc.now, user_id=user_id, codes=FAILED_PASSWORD_CODES))
+                if not rc.trusted(s) and (not s.asn or s.asn not in known)]
+        read: list[list[SignIn]] = []
+
+        def everything() -> list[SignIn]:
+            if not read:
+                read.append(rc.keep(rc.history.query(since, rc.now, user_id=user_id)))
+            return read[0]
+        episodes += [(user_id, acct, everything(), *span) for span in _judged_windows(
+            rc, window, since, users.get(user_id, ()), lambda begin, end: _guessed(rc, user_id, everything(), begin, end)[2],
             min_failures, min_ips, pool=pool)]
     for user_id, acct, rows, start, end in episodes:
+        rc.check_time()
         # (familiar: the networks the account used before, + those its own devices sign in from meanwhile)
         attempts, familiar, failures = _guessed(rc, user_id, rows, start, end)
         ips = {s.ip for s in failures}
@@ -968,7 +1046,7 @@ def distributed_attack(rc: RuleContext, merge: bool = True) -> list[Finding]:
         # A correct password from the user's own IP/network (or followed by his completed sign-in from the same
         # IP) is the user answering an MFA prompt, not the attacker - e.g. after a password reset. An unknown
         # ASN alone proves nothing: Entra logs some MFA interrupts first without network details.
-        known_ips = rc.history.user_profile(user_id, "ip", start) | {s.ip for s in attempts if s.success and s.device_id}
+        known_ips = rc.profile(user_id).values("ip", start) | {s.ip for s in attempts if s.success and s.device_id}
         known_nets = {_ip_net(ip) for ip in known_ips}
 
         def own(s: SignIn) -> bool:
@@ -1131,8 +1209,9 @@ def slow_spray(rc: RuleContext) -> list[Finding]:
     def known(user_id: str) -> tuple[set[str], set[int], set[str]]:
         """What the account used before ``start``: addresses (an IPv6 address by its /64), networks and devices."""
         if user_id not in profiles:
-            profiles[user_id] = ({_ip_net(i) for i in h.user_profile(user_id, "ip", start)}, h.user_asns(user_id, start),
-                                 h.user_devices(user_id, start))
+            profile = rc.profile(user_id)
+            profiles[user_id] = ({_ip_net(i) for i in profile.values("ip", start)}, profile.asns(start),
+                                 profile.devices(start))
         return profiles[user_id]
 
     def successes(user_id: str) -> tuple[list[SignIn], dict[tuple[str, Any], datetime]]:
@@ -1171,12 +1250,26 @@ def slow_spray(rc: RuleContext) -> list[Finding]:
                        and (_ip_net(x.ip) == _ip_net(s.ip) or (s.asn and x.asn == s.asn))
                        for x in signed if x.device_id)
 
-    def put_right(s: SignIn) -> bool:
-        before, after = TYPO_PUT_RIGHT
-        return any(_ip_net(o.ip) == _ip_net(s.ip) and s.created - before <= o.created <= s.created + after
-                   for o in successes(s.user_id)[0])
+    typed: dict[str, dict[str, list[datetime]]] = {}
 
-    counted = [s for s in rows if foreign(s) and not put_right(s)]
+    def put_right(s: SignIn) -> bool:
+        """A successful sign-in of the account from the same address (/64) within TYPO_PUT_RIGHT of the wrong password
+        - looked up by the address and the time, not by going through all the account did each time."""
+        if s.user_id not in typed:
+            by_net: dict[str, list[datetime]] = defaultdict(list)
+            for o in successes(s.user_id)[0]:
+                by_net[_ip_net(o.ip)].append(o.created)
+            typed[s.user_id] = {net: sorted(times) for net, times in by_net.items()}
+        before, after = TYPO_PUT_RIGHT
+        times = typed[s.user_id].get(_ip_net(s.ip), [])
+        first = bisect.bisect_left(times, s.created - before)  # (the first one from then on)
+        return first < len(times) and times[first] <= s.created + after
+
+    counted = []
+    for s in rows:
+        rc.check_time()
+        if foreign(s) and not put_right(s):
+            counted.append(s)
     # Every campaign in what was read, each window by itself (read late after days with the PC off: Tuesday's as well
     # as Friday's; one that goes on for days about once a day, as on time - _busiest_windows)
     tenant = _busiest_windows(counted, window, minimum, key=lambda s: s.user_id) if minimum > 0 else []
@@ -1313,8 +1406,11 @@ def _spray_campaign(rc: RuleContext, fails: list[SignIn], window: timedelta, thr
     if retried:
         fields[OWN_RETRY_FIELD] = linkify.cut_list((f"{who} ({how})" for who, (how, _why) in sorted(retried.items())), 300)
     if taken or without:  # (who must be secured for a response to count: radar.correlation.SECURE_FIELD - parsed
-        # back, so never shortened)
-        fields[SECURE_FIELD] = ", ".join(sorted({who.lower() for who in winners + without}))
+        # back, so never shortened. By the account's UPN, as its subjects: a sign-in Entra logged without it - a
+        # preliminary record - names the account by its display name; its other attempts give the UPN)
+        upn = {x.user_id: x.upn.lower() for x in fails + got_in if "@" in x.upn}
+        fields[SECURE_FIELD] = ", ".join(sorted({upn.get(x.user_id) or x.who.lower() for x in got_in
+                                                 if x in taken or x.who in without}))
     if exposed:
         fields["Admins / no MFA among them"] = linkify.cut_list(sorted(exposed), 300)
     share = max(1, (MAX_EVIDENCE - len(got_in)) // len(users))  # every account is seen in the evidence
@@ -1441,6 +1537,7 @@ def mfa_fatigue(rc: RuleContext) -> list[Finding]:
     start, end = rc.span(denials, window)
     found = []
     for user_id in rc.history.candidates(start, end, (MFA_DENIED_CODE,), "user_id", minimum):
+        rc.check_time()
         rows = rc.keep(rc.history.query(start, end, user_id=user_id, codes=(MFA_DENIED_CODE,)))
         # each round of prompts by itself - read late (days with the PC off), Tuesday's as well as Friday's (_attacks)
         for count, window_rows in _attacks(rows, window, minimum):
@@ -1520,6 +1617,7 @@ def impossible_travel(rc: RuleContext) -> list[Finding]:
     ignore_phones = bool(cfg.get("ignore_phone_networks", True))
     out = []
     for s in sorted(rc.new, key=lambda x: x.created):
+        rc.check_time()
         if not (s.success and s.user_id and s.lat is not None) or (interactive_only and not s.interactive):
             continue
         if not s.city or rc.trusted(s):  # country-level geolocation only, or corporate/VPN egress
@@ -1585,6 +1683,7 @@ def _new_country_verdict(rc: RuleContext, s: SignIn) -> tuple[int, str] | None:
 def new_country(rc: RuleContext) -> list[Finding]:
     out, seen = [], set()
     for s in sorted(rc.new, key=lambda x: x.created):
+        rc.check_time()
         if (s.user_id, s.country) in seen:
             continue
         verdict = _new_country_verdict(rc, s)
@@ -1621,7 +1720,9 @@ def _device_elsewhere(rc: RuleContext, s: SignIn, first: datetime, last: datetim
     """The same device active in another country at a time it cannot have been in both: at or after its first
     sign-in here, or so shortly before that no journey covers the distance. (Its activity there, and when.)"""
     max_kmh = float(rc.cfg("impossible_travel").get("max_speed_kmh", 900))
-    for o, begin, end in ((o, b, e) for o, b, e, _n in rc.history.activity(first - timedelta(hours=24), last + timedelta(hours=1), s.user_id)):
+    # (only that device's runs are read: its key in the record is its id - not each run of the account's, every time)
+    runs = rc.history.activity(first - timedelta(hours=24), last + timedelta(hours=1), s.user_id, device=s.device_id or None)
+    for o, begin, end in ((o, b, e) for o, b, e, _n in runs):
         if o.device_id != s.device_id or not o.country or o.country == s.country or rc.on_virtual_host(o, begin):
             continue  # (a device-code sign-in carries the approving device's id at the address of another machine)
         if end >= first:
@@ -1707,20 +1808,26 @@ def new_country_background(rc: RuleContext) -> list[Finding]:
                 and presence.device_class(s) != presence.SERVICE:
             groups[(s.user_id, s.country)].append(s)
     out = []
-    known: dict[str, tuple[datetime, Counter, set[str]]] = {}
+    # account -> (the first sign-in it was worked out for, its countries before, where its runs were - worked out only
+    # when the country is not among the first -, the hour before and the 30 days before that)
+    known: dict[str, list] = {}
     for (user_id, country), items in groups.items():
+        rc.check_time()
         first = min(items, key=lambda x: x.created)
         # What the account did before the first of these sign-ins - also when they are read late. Countries that
         # begin within the hour share it; read late, Friday's country is judged with the days up to Friday, not with
         # what was known before Tuesday's.
         if user_id not in known or abs(first.created - known[user_id][0]) > timedelta(hours=1):
             before, since = first.created - timedelta(hours=1), first.created - timedelta(days=30)
+            known[user_id] = [first.created, rc.countries(user_id, before, False), None, before, since]
+        _first, baseline, active_in, before, since = known[user_id]
+        if sum(baseline.values()) < min_baseline or country in baseline:
+            continue
+        if active_in is None:  # (the activity record: only for a country the sign-ins do not know - seldom)
             runs = rc.runs(user_id) if since >= rc.now - timedelta(days=31) else rc.history.activity(since, before, user_id)
-            seen = {x.country for x, b, e, _n in runs  # (the runs overlapping the 30 days before)
-                    if b <= before and e >= since and x.country and not rc.on_virtual_host(x, b)}
-            known[user_id] = (first.created, rc.countries(user_id, before, False), seen)
-        _first, baseline, active_in = known[user_id]
-        if sum(baseline.values()) < min_baseline or country in baseline or country in active_in:
+            active_in = known[user_id][2] = {x.country for x, b, e, _n in runs  # (the runs overlapping the 30 days before)
+                                             if b <= before and e >= since and x.country and not rc.on_virtual_host(x, b)}
+        if country in active_in:
             continue
         # signed in by hand from there as well about then - by the time a scan saw this on time, not days later in
         # what a backlog brings along -, and new_country reports that: its alert
@@ -1762,6 +1869,7 @@ def _back_at_home(rc: RuleContext, already: set[str]) -> list[Finding]:
     # late can hold its last hours abroad and its sign-ins at home after them
     where: dict[tuple[str, str], str] = {}
     for s in sorted(rc.new, key=lambda x: x.created):
+        rc.check_time()
         if not (s.success and not s.interactive and s.user_id and s.device_id and s.country) \
                 or presence.device_class(s) == presence.SERVICE or rc.on_virtual_host(s):
             continue
@@ -1986,19 +2094,38 @@ def session_theft(rc: RuleContext) -> list[Finding]:
     # Per session and day keep the closest-in-time cross-country/cross-device pair: it decides "simultaneous" vs
     # "travel". A session can live for weeks: each day it is used from two places is a finding of that day.
     pairs: dict[tuple[str, str], tuple[float, SignIn, SignIn]] = {}
-    for s in rc.new:
-        # Microsoft back-end services (e.g. 'Olympus') use the session on the user's behalf: never a second device.
-        # Nor are the tokens a device-code sign-in gave the machine that asked for it - that sign-in continuing,
-        # judged by the device_code rule (the approving device's session often carries them).
-        if not (s.success and s.session_id and s.user_id and s.country) or rc.trusted(s) or s.ms_backend \
-                or rc.device_code_flow(s):
-            continue
+    # Microsoft back-end services (e.g. 'Olympus') use the session on the user's behalf: never a second device.
+    # Nor are the tokens a device-code sign-in gave the machine that asked for it - that sign-in continuing,
+    # judged by the device_code rule (the approving device's session often carries them).
+    new = [s for s in rc.new if s.success and s.session_id and s.user_id and s.country and not rc.trusted(s)
+           and not s.ms_backend and not rc.device_code_flow(s)]
+    # A session's sign-ins are read once for all its new ones (a backlog of days brings thousands of one session),
+    # and looked at closely only when the session was used from more than one country at all.
+    span: dict[str, tuple[datetime, datetime]] = {}
+    for s in new:
+        lo, hi = span.get(s.session_id, (s.created, s.created))
+        span[s.session_id] = (min(lo, s.created), max(hi, s.created))
+    used: dict[str, list[SignIn]] = {}
+
+    def elsewhere(s: SignIn) -> list[SignIn]:
+        """The session's other uses that can be a second side for ``s`` (any time: the caller keeps to its hours)."""
+        if s.session_id not in used:
+            lo, hi = span[s.session_id]
+            rows = [o for o in rc.session_signins(s.session_id, lo - lookback, hi + timedelta(minutes=5)) if o.country]
+            if len({o.country for o in rows}) > 1:
+                rows = [o for o in rows if not rc.trusted(o) and not o.ms_backend and not rc.device_code_flow(o)]
+            else:
+                rows = []
+            used[s.session_id] = rows
+        return used[s.session_id]
+
+    for s in new:
+        start, end = s.created - lookback, s.created + timedelta(minutes=5)
         # (one device: the same device id on both sides. Two sides without one are not "the same device" - a cookie
         # stolen from an unmanaged computer is replayed on another unmanaged one)
-        others = [o for o in rc.history.query(s.created - lookback, s.created + timedelta(minutes=5),
-                                              session_id=s.session_id, success=True)
-                  if o.id != s.id and o.country and o.country != s.country and not rc.trusted(o)
-                  and not o.ms_backend and not (o.device_id and o.device_id == s.device_id) and not rc.device_code_flow(o)]
+        others = [o for o in elsewhere(s)
+                  if o.country != s.country and start <= o.created <= end and o.id != s.id
+                  and not (o.device_id and o.device_id == s.device_id)]
         if not others:
             continue
         o = min(others, key=lambda x: abs((x.created - s.created).total_seconds()))
@@ -2096,12 +2223,13 @@ def password_not_completed(rc: RuleContext) -> list[Finding]:
     candidates = rc.keep(rc.history.query(start, rc.now - settle, success=False, interactive_only=True))
     groups: dict[tuple, list[tuple[SignIn, Assessment]]] = defaultdict(list)
     for s in candidates:
+        rc.check_time()
         if not s.user_id or rc.trusted(s) or not password_proven(s):
             continue
         if rc.history.query(s.created - timedelta(minutes=5), s.created + timedelta(minutes=30),
                             user_id=s.user_id, ip=s.ip, success=True, limit=1):
             continue  # the user completed the sign-in from the same place: ordinary MFA prompt
-        familiar_net = s.asn in rc.history.user_asns(s.user_id, s.created) if s.asn else False
+        familiar_net = s.asn in rc.profile(s.user_id).asns(s.created) if s.asn else False
         # countries of ALL the user's successful sign-ins (the phone's background sign-ins on holiday count)
         familiar_cc = s.country in (set(rc.countries(s.user_id, s.created, True))
                                     | rc.profile_countries(s.user_id, s.created))
@@ -2110,7 +2238,7 @@ def password_not_completed(rc: RuleContext) -> list[Finding]:
         extra = []
         # successful sign-ins of the user from the same IP - also AFTER the attempt (the phone keeps using the holiday
         # Wi-Fi): that IP is the user's location. An attacker would need successes from there, which other rules flag.
-        known_ips = rc.history.user_profile(s.user_id, "ip", rc.now)
+        known_ips = rc.profile(s.user_id).values("ip", rc.now)
         if s.ip and (s.ip in known_ips or _ip_net(s.ip) in {_ip_net(i) for i in known_ips}):
             extra.append(Factor(-30, "The user's own devices sign in successfully from this IP "
                                      "(the user's location, e.g. holiday Wi-Fi)"))
@@ -2542,6 +2670,7 @@ def account_state(rc: RuleContext) -> list[Finding]:
                else f"acctstate|dis|{s.user_id}|{_day(s.created)}")
         used.setdefault(key, (breakglass, []))[1].append(s)
     for key, (breakglass, items) in used.items():
+        rc.check_time()
         # an emergency account is never in normal use: the office, its managed device and strong MFA take nothing off
         # that - they are where and how an emergency account is meant to be used, and how a stolen one is used as well
         s, a = _best([(x, rc.assessor.assess(x, 80 if breakglass else 60,
@@ -2580,7 +2709,8 @@ def account_state(rc: RuleContext) -> list[Finding]:
     since = rc.window_start(window, reach=window)
     episodes = []
     for user in sorted(refused):
-        attempts = [x for x in rc.keep(rc.history.query(since, rc.now, user_id=user)) if x.error_code == DISABLED_CODE]
+        rc.check_time()
+        attempts = rc.keep(rc.history.query(since, rc.now, user_id=user, codes=(DISABLED_CODE,)))
         episodes += [(user, span, [x for x in attempts if span[0] <= x.created <= span[1]]) for span in _judged_windows(
             rc, window, since, refused[user], lambda begin, end: [x for x in attempts if begin <= x.created <= end],
             minimum, pool=attempts)]
@@ -2778,6 +2908,17 @@ def _clamp(points: int, low: int, high: int) -> int:
     return max(low, min(high, points))
 
 
+def _change_place(rc: RuleContext, c: AccountChange, reg: SignIn | None) -> str:
+    """Where a change was made from, in words: the address the audit entry names - with the sign-in from it - or,
+    without a sign-in from that address (or without an address), the account's nearest sign-in, said as such."""
+    nearest = f"nearest sign-in: {_where(rc, reg)}" if reg is not None else ""
+    if not c.actor_ip:
+        return nearest
+    if reg is not None and reg.ip == c.actor_ip:
+        return _where(rc, reg)
+    return f"{c.actor_ip} (by the audit log)" + (f"; {nearest}" if nearest else "")
+
+
 def mfa_change(rc: RuleContext) -> list[Finding]:
     """MFA method added/reset, TAP issued or password reset - judged by WHERE it was done and WHAT signed in after.
 
@@ -2818,23 +2959,31 @@ def mfa_change(rc: RuleContext) -> list[Finding]:
         # change of his is judged, and the worst place counts: an attacker's authenticator added from his network hours
         # after the person's own passkey must not hide behind it.
         reg = None
+        place = ""  # where the change was made from, as the alert says it (_change_place)
         own = [c for c in changes if not c.by_admin]
         made: list[tuple[int, SignIn, Assessment, AccountChange]] = []
         for c in own:
             rows = rc.keep(rc.history.query(c.created - timedelta(minutes=60), c.created + timedelta(minutes=5),
                                             user_id=user_id, success=True))
             pool = [s for s in rows if s.app_id in SECURITY_INFO_APPS or (c.app_id and s.app_id == c.app_id)] or rows
+            # the audit entry names the address the change was made from: a sign-in from there is what made it - not
+            # the account's nearest one (its laptop at home refreshing tokens says nothing about a change made
+            # elsewhere). None from there (a client on IPv6: Entra names a Microsoft address): the nearest.
+            there = [s for s in rows if c.actor_ip and s.ip == c.actor_ip]
+            pool = [s for s in pool if s in there] or there or pool
             if pool:
                 x = min(pool, key=lambda s: abs((s.created - c.created).total_seconds()))
                 pts, ra = _context(rc, x)
                 made.append((pts, x, ra, c))
         if made:
             pts, reg, ra, c = max(made, key=lambda m: m[0])
-            factors.append(Factor(_clamp(pts, -30, 40), f"Change made from {_where(rc, reg)}"
+            place = _change_place(rc, c, reg)
+            factors.append(Factor(_clamp(pts, -30, 40), f"Change made from {place}"
                                   + (f" ({c.detail}, {timefmt.clock(c.created)})" if len(own) > 1 else "")
                                   + (f": {ra.top_reasons(2)}" if ra.factors else "")))
         elif own:
             factors.append(Factor(0, "The user's sign-in at the time of the change is not in the local history"))
+            place = next((_change_place(rc, c, None) for c in own if c.actor_ip), "")
 
         # 2) what signed in afterwards from a device / network the user had not used before. "Before" ends 12 h
         # ahead of the change: an attacker's own session (phished shortly before he registers his method) must
@@ -2878,8 +3027,8 @@ def mfa_change(rc: RuleContext) -> list[Finding]:
         fields = {"User": upn, "Changes": "; ".join(_collapse_changes(changes))}
         if admins:
             fields["Changed by"] = ", ".join(admins)
-        if reg:
-            fields["Change made from"] = _where(rc, reg)
+        if place:
+            fields["Change made from"] = place
         if fresh:
             seen_where: dict[tuple, str] = {}
             for x in sorted(fresh, key=lambda x: x[1].created):
@@ -2939,7 +3088,7 @@ def aitm_replay(rc: RuleContext) -> list[Finding]:
             summary=(f"{s.who} completed MFA from {s.location} ({s.ip}, {rc.assessor.asn_label(s.asn)}) without "
                      f"device identity. Phishing proxies (Evilginx, Tycoon 2FA ...) run in datacenters and complete "
                      f"the victim's MFA themselves to steal the session cookie. Assessment: {a.top_reasons()}."),
-            occurred_at=min(x.created for x, _ in items), fields={"User": s.who, "IP": s.ip, "App": s.app},
+            occurred_at=min(x.created for x, _ in items), fields={"User": s.who, "IP address": s.ip, "App": s.app},
             evidence=_evidence([x for x, _ in items]),
             recommendation="Ask the user whether they just signed in through a link (e-mail, Teams, QR code). If not "
                            "sure: revoke sessions, reset the password, check MFA methods and inbox rules. Long term: "
@@ -2953,7 +3102,9 @@ def aitm_replay(rc: RuleContext) -> list[Finding]:
         if not (r.success and r.session_id and r.user_id and r.asn) or rc.trusted(r) or r.ms_backend \
                 or rc.device_code_flow(r):
             continue  # (a device-code sign-in and its tokens: one event, judged by the device_code rule)
-        anchors = [o for o in rc.history.query(r.created - window, r.created, session_id=r.session_id, success=True)
+        if r.session_id in pairs:
+            continue  # (the session's first pair is the one that is judged)
+        anchors = [o for o in rc.session_signins(r.session_id, r.created - window, r.created)
                    if o.id != r.id and o.interactive and o.fresh_mfa and o.asn and o.asn != r.asn
                    and o.ip != r.ip and not rc.trusted(o) and not rc.device_code_flow(o)]
         if not anchors:
@@ -2987,7 +3138,7 @@ def aitm_replay(rc: RuleContext) -> list[Finding]:
         if o.client and r.client and o.client != r.client:
             extra.append(Factor(10, f"Different client than at the MFA ({o.client.replace('|', ', ')} vs "
                                     f"{r.client.replace('|', ', ')})"))
-        back = rc.history.query(r.created, r.created + timedelta(minutes=15), session_id=sid, success=True)
+        back = rc.session_signins(sid, r.created, r.created + timedelta(minutes=15))
         returns = [b for b in back if b.id != r.id and b.asn == o.asn]
         # in a replay the side that did the MFA (the proxy, the person) keeps using the session as well: going back
         # and forth is one device on two network paths only when the side that used the session elsewhere is the
@@ -3174,8 +3325,8 @@ def role_activation(rc: RuleContext) -> list[Finding]:
             key=f"roleact|{user_id}|{day}", rule_id="role_activation", severity=Severity.INFO, score=15,
             signal="role_activated", subjects=[upn], factors=[(15, f"Admin role activated, {why}")],
             title=f"Admin role activated: {upn} ({', '.join(roles[:3])})",
-            summary=(f"{upn} activated {', '.join(roles)}, {why} (record only: a step for attack chains, no alert on "
-                     f"its own)."),
+            summary=(f"{upn} activated {', '.join(roles)}, {why} (record only: no alert on its own; it comes up when it "
+                     f"follows on from a suspicion)."),
             fields={"User": upn, "Roles": ", ".join(roles)}, evidence=[c.evidence() for c in acts], **common))
     return out
 
@@ -3293,6 +3444,7 @@ def signin_wave(rc: RuleContext) -> list[Finding]:
     foreign: dict[str, bool] = {}
     clusters: dict[tuple[str, str], dict[str, list[SignIn]]] = defaultdict(lambda: defaultdict(list))
     for s in rows:
+        rc.check_time()
         if s.id not in foreign:
             foreign[s.id] = _foreign_to_user(rc, s)
         if not foreign[s.id]:
@@ -3413,6 +3565,11 @@ def hostile_reuse(rc: RuleContext) -> list[Finding]:
             factors.append((35, f"{len(successes)} successful sign-in(s) from it: {', '.join(sorted({s.who for s in successes}))}"))
         score = min(100, sum(p for p, _ in factors))
         got_in = sorted({s.who for s in successes})
+        # who must be secured - the accounts it got the password of: radar.correlation.SECURE_FIELD (parsed back, so
+        # never shortened). For them it is "password known" or further, for the accounts only tried it is not (ties).
+        # By the account's UPN, as its subjects - from its other sign-ins when one was logged without it
+        upn = {s.user_id: s.upn.lower() for s in hits if "@" in s.upn}
+        secure = sorted({upn[s.user_id] for s in accepted + successes if s.user_id in upn})
         title = (f"Signed in from a known attacker address: {linkify.cut_list(got_in, 120)}" if got_in else
                  f"Known attacker address also used on {len(others)} other account(s): {ip}")
         s0 = hits[-1]
@@ -3426,7 +3583,8 @@ def hostile_reuse(rc: RuleContext) -> list[Finding]:
                      + ". Whoever is behind that address is working on more than one account."),
             occurred_at=min(s.created for s in hits),
             fields={"IP address": ip, "Accounts": linkify.cut_list(sorted({s.who for s in hits}), 300),
-                    "Known from": first.describe(), "Risk score": f"{score}/100"},
+                    "Known from": first.describe(), "Risk score": f"{score}/100",
+                    **({SECURE_FIELD: ", ".join(secure)} if secure else {})},
             evidence=_evidence(hits),
             recommendation=("Treat every account that signed in successfully from this address as taken over: revoke its "
                             "sessions and reset its password. " if successes else "")

@@ -1,19 +1,115 @@
 """Local sign-in history (SQLite) used for baselines, windowed detections and risk scoring."""
 from __future__ import annotations
 
+import bisect
 import json
 import logging
 import sqlite3
+import time
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 from . import netintel
 from .models import AccountChange, SignIn
 
 log = logging.getLogger(__name__)
+# how often SQLite looks at the clock while one statement runs (its virtual machine's steps: a few milliseconds' work)
+PROGRESS_STEPS = 20_000
+
+
+class TimeLimit(Exception):
+    """A step ran out of the time it has (SignInHistory.time_limit): what it was doing is not complete."""
+
+    def __init__(self, seconds: float):
+        super().__init__(f"did not finish within {seconds:g} s")
+        self.seconds = seconds
+
+
+class _Connection(sqlite3.Connection):
+    """The history's connection: while a time limit is on (SignInHistory.time_limit) it starts no statement once the
+    time is up, and SQLite stops one that is running then - every way the history is used goes through here, the
+    companions that keep their own tables in it (``conn``) included."""
+
+    deadline: float | None = None  # time.monotonic() at which the time is up (None: no limit)
+    limit = 0.0                    # the seconds the limit gave
+    expired = False                # the limit stopped something - even if the code it stopped caught that
+
+    def check(self) -> None:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.expired = True
+            raise TimeLimit(self.limit)
+
+    def overdue(self) -> int:
+        """SQLite's progress handler: non-zero stops the running statement (it then raises "interrupted")."""
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            self.expired = True
+            return 1
+        return 0
+
+    def stopped(self, exc: sqlite3.OperationalError) -> None:
+        """Raise TimeLimit for the error of a statement the progress handler stopped (else nothing)."""
+        if self.expired and "interrupt" in str(exc).lower():
+            raise TimeLimit(self.limit) from exc
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:  # type: ignore[override]
+        self.check()
+        try:
+            return self.cursor(_Cursor).execute(sql, parameters)
+        except sqlite3.OperationalError as exc:
+            self.stopped(exc)
+            raise
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:  # type: ignore[override]
+        self.check()
+        try:
+            return self.cursor(_Cursor).executemany(sql, parameters)
+        except sqlite3.OperationalError as exc:
+            self.stopped(exc)
+            raise
+
+    def executescript(self, script: str, /) -> sqlite3.Cursor:  # type: ignore[override]
+        self.check()
+        try:
+            return self.cursor(_Cursor).executescript(script)
+        except sqlite3.OperationalError as exc:
+            self.stopped(exc)
+            raise
+
+
+class _Cursor(sqlite3.Cursor):
+    """The rows of a statement are read step by step after it started: a stop for the time limit comes up here too."""
+
+    def __next__(self) -> Any:
+        try:
+            return super().__next__()
+        except sqlite3.OperationalError as exc:
+            self.connection.stopped(exc)  # type: ignore[attr-defined]
+            raise
+
+    def fetchone(self) -> Any:
+        try:
+            return super().fetchone()
+        except sqlite3.OperationalError as exc:
+            self.connection.stopped(exc)  # type: ignore[attr-defined]
+            raise
+
+    def fetchmany(self, *args: Any, **kw: Any) -> list[Any]:
+        try:
+            return super().fetchmany(*args, **kw)
+        except sqlite3.OperationalError as exc:
+            self.connection.stopped(exc)  # type: ignore[attr-defined]
+            raise
+
+    def fetchall(self) -> list[Any]:
+        try:
+            return super().fetchall()
+        except sqlite3.OperationalError as exc:
+            self.connection.stopped(exc)  # type: ignore[attr-defined]
+            raise
 
 
 def profile_values(s: SignIn) -> list[tuple[str, str]]:
@@ -71,6 +167,85 @@ def _risk_rose(before: SignIn, now: SignIn) -> bool:
 def _row(s: SignIn) -> tuple:
     return (s.id, s.created.timestamp(), s.user_id, s.ip, s.country, s.error_code, int(s.interactive),
             int(s.lat is not None and s.lon is not None), s.asn, s.device_id, s.session_id, s.app_id, s.to_json())
+
+
+class CountryTimes:
+    """When an account signed in successfully from which country (SignInHistory.country_times): what
+    :meth:`SignInHistory.user_countries` counts, for any time - read once, counted in memory. A run of the rules asks
+    that for every sign-in it judges (new_country), and a backlog of days brings thousands of an account's sign-ins at
+    once. ``hidden``: the account's sign-ins the rules must not see (rules._Without), taken off as it does."""
+
+    def __init__(self, rows: Iterable[tuple[float, str, int]], hidden: Sequence[SignIn] = ()):
+        every: dict[str, list[float]] = {}
+        by_hand: dict[str, list[float]] = {}
+        for ts, country, interactive in rows:
+            every.setdefault(country, []).append(ts)
+            if interactive:
+                by_hand.setdefault(country, []).append(ts)
+        # (the countries in the order SQLite's GROUP BY gives them: Counter.most_common keeps it among equal counts)
+        self._every = {country: sorted(every[country]) for country in sorted(every)}
+        self._by_hand = {country: sorted(by_hand[country]) for country in sorted(by_hand)}
+        self._hidden = list(hidden)
+
+    def before(self, before: datetime, interactive_only: bool) -> Counter:
+        """The countries before ``before`` and how often: user_countries(user, before, interactive_only)."""
+        moment, found = before.timestamp(), Counter()
+        for country, times in (self._by_hand if interactive_only else self._every).items():
+            n = bisect.bisect_left(times, moment)  # (how many lie before it)
+            if n:
+                found[country] = n
+        if not self._hidden:
+            return found
+        for s in self._hidden:
+            if s.success and s.country and s.created < before and (s.interactive or not interactive_only):
+                found[s.country] -= 1
+        return +found  # (what is left with a count)
+
+
+class AccountProfile:
+    """One account's 30-day profile (the ``profile`` table), read once (SignInHistory.account_profile): what
+    user_profile, user_devices, user_asns, user_clients, first_use, user_first_seen, user_network_stats and
+    user_anon_days answer, for any time - from memory. The rules ask these for every sign-in they judge (the assessor,
+    signin_wave ...; RuleContext.profile); nothing writes the profile while they run."""
+
+    def __init__(self, rows: Iterable[tuple[str, str, float, int]]):
+        self._entries: dict[str, dict[str, tuple[float, int]]] = {}  # kind -> value -> (first seen, sign-ins)
+        for kind, value, first, n in rows:
+            self._entries.setdefault(kind, {})[value] = (first, n)
+        self._times: dict[str, tuple[list[float], list[str]]] = {}  # kind -> its first-seen times in order, the values
+        for kind, values in self._entries.items():
+            ordered = sorted((first, value) for value, (first, _n) in values.items())
+            self._times[kind] = ([first for first, _v in ordered], [value for _f, value in ordered])
+        self._first = min((first for values in self._entries.values() for first, _n in values.values()), default=None)
+
+    def values(self, kind: str, before: datetime) -> set[str]:
+        """user_profile: the values of one kind first seen before ``before``."""
+        times, values = self._times.get(kind, ([], []))
+        return set(values[:bisect.bisect_left(times, before.timestamp())])
+
+    def devices(self, before: datetime) -> set[str]:
+        return self.values("device", before)
+
+    def asns(self, before: datetime) -> set[int]:
+        return {int(value) for value in self.values("asn", before)}
+
+    def clients(self, before: datetime) -> set[str]:
+        return self.values("client", before)
+
+    def first_use(self, kind: str, value: Any) -> datetime | None:
+        entry = self._entries.get(kind, {}).get(str(value))
+        return datetime.fromtimestamp(entry[0]).astimezone() if entry else None
+
+    def first_seen(self) -> datetime | None:
+        return datetime.fromtimestamp(self._first).astimezone() if self._first is not None else None
+
+    def network_stats(self, asn: Any) -> tuple[datetime, int] | None:
+        entry = self._entries.get("asn", {}).get(str(asn))
+        return (datetime.fromtimestamp(entry[0]).astimezone(), int(entry[1])) if entry else None
+
+    def anon_days(self, before: datetime) -> int:
+        day = before.astimezone().strftime("%Y-%m-%d")
+        return sum(1 for value in self._entries.get("anonday", {}) if value < day)
 
 
 SCHEMA_VERSION = 5
@@ -149,6 +324,21 @@ CREATE TABLE IF NOT EXISTS unjudged (id TEXT PRIMARY KEY, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS forgotten (id TEXT PRIMARY KEY, ts REAL NOT NULL);
 """
 ACTIVITY_GAP = 2 * 3600  # seconds without a sign-in that end a run of activity
+# Each run's network and device name in columns of their own, and an index that holds all that Machines reads of the
+# record (device_users: once per scan - from every run's JSON that took 11 to 16 s on 3,000 accounts, 0.2 s from the
+# index). Not in SCHEMA: a history written before them gets them the way a new one does - once, in one step, at the
+# first start that may write (_upgrade_activity). The columns have no type: they hold exactly what json_extract gives.
+ACTIVITY_UPGRADE = (
+    "ALTER TABLE activity ADD COLUMN asn",
+    "ALTER TABLE activity ADD COLUMN device_name",
+    "UPDATE activity SET asn=json_extract(data, '$.asn'), device_name=json_extract(data, '$.device_name')",
+    "CREATE INDEX IF NOT EXISTS ix_activity_dev ON activity(device, user_id, asn, device_name, n, first_ts)",
+)
+ACTIVITY_COLUMNS = ("asn", "device_name")
+DEVICE_USERS = "SELECT device, user_id, asn, device_name, SUM(n), MIN(first_ts) FROM activity GROUP BY 1, 2, 3, 4"
+# (the same from the JSON: a history opened read-only before a scan upgraded it)
+_DEVICE_USERS_JSON = ("SELECT device, user_id, json_extract(data, '$.asn'), json_extract(data, '$.device_name'), SUM(n), "
+                      "MIN(first_ts) FROM activity GROUP BY 1, 2, 3, 4")
 
 
 class SignInHistory:
@@ -160,14 +350,18 @@ class SignInHistory:
         self.enriched = 0  # stored rows replaced by a more complete copy (see add)
         self.rerated = 0   # stored rows Entra rated riskier since (see add)
         self.was_reset = False
+        self._conn: _Connection
         if read_only:
-            self._conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+            self._conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=30,
+                                         factory=_Connection)
+            self._activity_columns = self._has_activity_columns()  # (a scan has upgraded it - or not yet)
             return
-        self._conn = sqlite3.connect(str(path), timeout=30)
+        self._conn = sqlite3.connect(str(path), timeout=30, factory=_Connection)
         if str(path) != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
         self.was_reset = self._migrate()
         self._conn.executescript(SCHEMA)
+        self._activity_columns = self._upgrade_activity()
         if self._backfill:  # v2/v3 -> v4: (re)build the profile from the history we already have
             self._rebuild_profile()
         if not self._conn.execute("SELECT 1 FROM meta WHERE key='activity'").fetchone():
@@ -192,6 +386,60 @@ class SignInHistory:
             return False
         self._conn.executescript("DROP TABLE IF EXISTS signins; DROP TABLE IF EXISTS profile;")
         return True
+
+    def _has_activity_columns(self) -> bool:
+        """The activity record has its network and device name in columns (ACTIVITY_UPGRADE), filled."""
+        try:
+            have = {r[1] for r in self._conn.execute("PRAGMA table_info(activity)")}
+            return set(ACTIVITY_COLUMNS) <= have and self._conn.execute(
+                "SELECT 1 FROM meta WHERE key='activity_columns'").fetchone() is not None
+        except sqlite3.Error:  # (a history without its tables yet)
+            return False
+
+    def _upgrade_activity(self) -> bool:
+        """Give the activity record its columns (ACTIVITY_UPGRADE) - once, in one transaction with the mark that it is
+        done: stopped half-way (the PC goes off, the process ends, a statement fails), nothing of it is there and the
+        next start does it again. A history opened read-only is never upgraded: it reads the JSON until a scan has.
+        Returns whether the record has its columns now; it is said in the log, with how long it took."""
+        if self._has_activity_columns():
+            self._fill_activity_columns()
+            return True
+        started = time.monotonic()
+        try:
+            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            have = {r[1] for r in self._conn.execute("PRAGMA table_info(activity)")}
+            for step in ACTIVITY_UPGRADE:
+                if not any(step.endswith(f"ADD COLUMN {column}") for column in have):
+                    self._conn.execute(step)
+            self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('activity_columns', '1')")
+            runs = self._conn.execute("SELECT COUNT(*) FROM activity").fetchone()[0]
+            top = self._conn.execute("SELECT MAX(rowid) FROM activity").fetchone()[0] or 0
+            self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('activity_filled', ?)", (str(top),))
+            self._conn.commit()
+        except sqlite3.Error:
+            self._conn.rollback()
+            log.warning("Activity record not upgraded - it is read as before, and the next start tries again", exc_info=True)
+            return False
+        log.info("Activity record upgraded (once) in %.1f s for %d runs: their network and device name have columns of "
+                 "their own", time.monotonic() - started, runs)
+        return True
+
+    def _fill_activity_columns(self) -> None:
+        """Runs recorded since the last start without their columns get them: a version before this one, used for a
+        while after the upgrade, records runs its own way. Only the runs added since are looked at (meta
+        'activity_filled': the newest run seen so far)."""
+        try:
+            row = self._conn.execute("SELECT value FROM meta WHERE key='activity_filled'").fetchone()
+            seen = int(row[0]) if row else 0
+            top = self._conn.execute("SELECT MAX(rowid) FROM activity").fetchone()[0] or 0
+            if top > seen:
+                self._conn.execute(
+                    "UPDATE activity SET asn=json_extract(data, '$.asn'), device_name=json_extract(data, '$.device_name') "
+                    "WHERE rowid>? AND asn IS NULL AND device_name IS NULL", (seen,))
+                self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('activity_filled', ?)", (str(top),))
+        except (sqlite3.Error, ValueError):
+            log.warning("Runs of activity could not be checked for their columns", exc_info=True)
 
     def _rebuild_profile(self) -> None:
         """Merge every stored successful sign-in into the profile (keeps entries of purged rows)."""
@@ -239,6 +487,9 @@ class SignInHistory:
                     changed[run[0]] = run
                 else:
                     cur = self._conn.execute(
+                        "INSERT INTO activity(user_id, device, ip, first_ts, last_ts, n, data, asn, device_name) VALUES("
+                        "?1,?2,?3,?4,?5,1,?6,json_extract(?6, '$.asn'),json_extract(?6, '$.device_name'))"
+                        if self._activity_columns else
                         "INSERT INTO activity(user_id, device, ip, first_ts, last_ts, n, data) VALUES(?,?,?,?,?,1,?)",
                         (*key, ts, ts, s.to_json()))
                     run = [cur.lastrowid, ts, ts, 1]
@@ -248,11 +499,13 @@ class SignInHistory:
         except Exception:  # the record is an extra: a problem with it must not stop the scan
             log.warning("Activity record not updated", exc_info=True)
 
-    def activity(self, start: datetime, end: datetime, user_id: str | None = None) -> list[tuple[SignIn, datetime, datetime, int]]:
-        """Runs of activity that overlap [start, end]: (first sign-in of the run, begin, end, number of sign-ins)."""
+    def activity(self, start: datetime, end: datetime, user_id: str | None = None,
+                 device: str | None = None) -> list[tuple[SignIn, datetime, datetime, int]]:
+        """Runs of activity that overlap [start, end]: (first sign-in of the run, begin, end, number of sign-ins).
+        ``device``: only the runs of that device (its key: presence.device_key - its id, when it has one)."""
         sql = "SELECT data, first_ts, last_ts, n FROM activity WHERE last_ts>=? AND first_ts<=?" + (
-            " AND user_id=?" if user_id else "") + " ORDER BY first_ts"
-        params = (start.timestamp(), end.timestamp()) + ((user_id,) if user_id else ())
+            " AND user_id=?" if user_id else "") + (" AND device=?" if device else "") + " ORDER BY first_ts"
+        params = (start.timestamp(), end.timestamp()) + ((user_id,) if user_id else ()) + ((device,) if device else ())
         return [(SignIn.from_json(data), datetime.fromtimestamp(first, timezone.utc), datetime.fromtimestamp(last, timezone.utc), n)
                 for data, first, last, n in self._conn.execute(sql, params)]
 
@@ -263,6 +516,39 @@ class SignInHistory:
     def conn(self) -> sqlite3.Connection:
         """The database connection, for companions that keep their own tables here (apps.AppStore)."""
         return self._conn
+
+    # ---------------------------------------------------------- time limit
+    @contextmanager
+    def time_limit(self, seconds: float | None) -> Iterator[None]:
+        """Inside the block the history has ``seconds`` (0 or None: no limit): once they are up, every statement is
+        refused and one that is running is stopped - both with TimeLimit. A check of a scan that would otherwise run
+        for hours (a backlog of days, a question that grew with the tenant) is stopped where it next asks the history;
+        for a long loop in Python there is :meth:`check_time`. Whether the limit stopped something is
+        :attr:`timed_out` - also when the code it stopped caught the TimeLimit and went on. Limits do not nest:
+        leaving the block, however it is left, takes the limit away."""
+        conn = self._conn
+        conn.expired = False
+        if not seconds or seconds <= 0:
+            yield
+            return
+        conn.limit = float(seconds)
+        conn.deadline = time.monotonic() + float(seconds)
+        conn.set_progress_handler(conn.overdue, PROGRESS_STEPS)
+        try:
+            yield
+        finally:
+            conn.deadline = None
+            conn.set_progress_handler(None, 0)
+
+    @property
+    def timed_out(self) -> bool:
+        """The time limit of the current (or the last) :meth:`time_limit` block stopped something."""
+        return bool(self._conn.expired)
+
+    def check_time(self) -> None:
+        """Raise TimeLimit when the time of the current :meth:`time_limit` block is up - for a loop in Python that asks
+        the history nothing for a while."""
+        self._conn.check()
 
     # -------------------------------------------------------------- write
     def add(self, signins: Sequence[SignIn], unjudged: bool = False, since: datetime | None = None) -> list[SignIn]:
@@ -388,6 +674,17 @@ class SignInHistory:
         params = (start.timestamp(), end.timestamp()) + ((user_id,) if user_id else ())
         return [AccountChange.from_json(r[0]) for r in self._conn.execute(sql, params)]
 
+    def change(self, change_id: str) -> AccountChange | None:
+        """The account change with this audit id (None: not stored, or no longer)."""
+        row = self._conn.execute("SELECT data FROM changes WHERE id=?", (change_id,)).fetchone()
+        return AccountChange.from_json(row[0]) if row else None
+
+    def trusted_at(self, ip: str, before: datetime) -> bool:
+        """Did Entra take this address for a trusted named location in a sign-in at or before ``before``? (Of the
+        sign-ins still stored.)"""
+        return self._conn.execute("SELECT 1 FROM signins WHERE ip=? AND ts<=? AND instr(data, ?)>0 LIMIT 1",
+                                  (ip, before.timestamp(), '"trusted_network": true')).fetchone() is not None
+
     def add_indicators(self, indicators: Sequence[Any]) -> None:
         """Remember attacker addresses (the same address from the same finding again: the later time counts)."""
         self._conn.executemany(
@@ -424,10 +721,30 @@ class SignInHistory:
                "ORDER BY ts DESC LIMIT ?")
         return [SignIn.from_json(r[0]) for r in self._conn.execute(sql, (since.timestamp(), int(limit)))]
 
-    def pending(self) -> tuple[list[str], list[SignIn]]:
-        """The sign-ins that are stored but not judged yet: (their keys for :meth:`judged`, the sign-ins)."""
-        rows = self._conn.execute("SELECT u.id, s.data FROM unjudged u JOIN signins s ON s.id=u.id ORDER BY s.ts").fetchall()
+    def pending(self, limit: int | None = None) -> tuple[list[str], list[SignIn]]:
+        """The sign-ins that are stored but not judged yet: (their keys for :meth:`judged`, the sign-ins), the oldest
+        first. ``limit``: only the oldest so many - a backlog of days is judged in portions, and what is not in this one
+        is not even read (224,000 sign-ins take gigabytes of memory)."""
+        # The waiting list picks the sign-ins first, and only those are read. Joined the plain way, SQLite walked ALL
+        # stored sign-ins by their time to find the few that wait: 19 s for 500 new ones in a history of a million.
+        # (LIMIT -1 is no limit; any LIMIT keeps SQLite from folding the inner query back into that plain join.
+        # A waiting entry whose sign-in is gone takes no place in the portion.)
+        sql = ("SELECT p.id, s.data FROM (SELECT u.id, u.ts FROM unjudged u"
+               " WHERE EXISTS (SELECT 1 FROM signins WHERE id=u.id) ORDER BY u.ts LIMIT ?) p"
+               " JOIN signins s ON s.id=p.id ORDER BY p.ts")
+        rows = self._conn.execute(sql, (int(limit) if limit else -1,)).fetchall()
         return [r[0] for r in rows], [SignIn.from_json(r[1]) for r in rows]
+
+    def waiting(self) -> int:
+        """How many sign-ins wait to be judged (see :meth:`pending`)."""
+        return self._conn.execute("SELECT COUNT(*) FROM unjudged u JOIN signins s ON s.id=u.id").fetchone()[0]
+
+    def oldest_waiting(self) -> datetime | None:
+        """When the oldest sign-in that waits to be judged happened (None: nothing waits)."""
+        # (from the waiting list, as in pending: joined the plain way, SQLite walked the stored sign-ins by their time)
+        row = self._conn.execute(
+            "SELECT MIN(u.ts) FROM unjudged u WHERE EXISTS (SELECT 1 FROM signins WHERE id=u.id)").fetchone()
+        return datetime.fromtimestamp(row[0], timezone.utc) if row and row[0] is not None else None
 
     def judged(self, keys: Sequence[str]) -> None:
         """These were judged and what was found is in the alert store: they wait no longer."""
@@ -515,20 +832,33 @@ class SignInHistory:
         return [SignIn.from_json(r[0]) for r in self._conn.execute(sql, params)]
 
     def candidates(self, start: datetime, end: datetime, codes: Iterable[int], group_by: str,
-                   minimum: int, distinct_users: bool = False) -> list[str]:
-        """Keys (user_id or ip) with at least ``minimum`` failures (or distinct users) in the range."""
+                   minimum: int, distinct_users: bool = False, min_ips: int = 0) -> list[str]:
+        """Keys (user_id or ip) with at least ``minimum`` failures (or distinct users) in the range - and with
+        ``min_ips``, from at least that many addresses (no address counts as one, as it does in a set of them)."""
         if group_by not in ("user_id", "ip"):
             raise ValueError(group_by)
         codes = list(codes)
         measure = "COUNT(DISTINCT user_id)" if distinct_users else "COUNT(*)"
         sql = (f"SELECT {group_by} FROM signins WHERE ts>=? AND ts<=? AND {group_by}<>'' "
-               f"AND error_code IN ({','.join('?' * len(codes))}) GROUP BY {group_by} HAVING {measure}>=?")
-        return [r[0] for r in self._conn.execute(sql, [start.timestamp(), end.timestamp(), *codes, minimum])]
+               f"AND error_code IN ({','.join('?' * len(codes))}) GROUP BY {group_by} HAVING {measure}>=?"
+               + (" AND COUNT(DISTINCT ip) + MAX(ip IS NULL)>=?" if min_ips else ""))
+        return [r[0] for r in self._conn.execute(sql, [start.timestamp(), end.timestamp(), *codes, minimum]
+                                                 + ([min_ips] if min_ips else []))]
 
     def user_countries(self, user_id: str, before: datetime, interactive_only: bool) -> Counter:
         sql = ("SELECT country, COUNT(*) FROM signins WHERE user_id=? AND ts<? AND error_code=0 AND country<>''"
                + (" AND interactive=1" if interactive_only else "") + " GROUP BY country")
         return Counter({c: n for c, n in self._conn.execute(sql, (user_id, before.timestamp()))})
+
+    def country_times(self, user_id: str, hidden: Sequence[SignIn] = ()) -> CountryTimes:
+        """The account's successful sign-ins with a country, read once: :meth:`user_countries` for any time."""
+        return CountryTimes(self._conn.execute(
+            "SELECT ts, country, interactive FROM signins WHERE user_id=? AND error_code=0 AND country<>''", (user_id,)),
+            hidden)
+
+    def account_profile(self, user_id: str) -> AccountProfile:
+        """The account's 30-day profile, read once: the questions below for any time."""
+        return AccountProfile(self._conn.execute("SELECT kind, value, first_ts, n FROM profile WHERE user_id=?", (user_id,)))
 
     def previous_geo_success(self, user_id: str, before: datetime, after: datetime, exclude_id: str,
                              interactive_only: bool) -> SignIn | None:
@@ -615,6 +945,12 @@ class SignInHistory:
         sql = "SELECT COUNT(DISTINCT user_id) FROM profile WHERE kind='asn' AND value=? AND first_ts<? AND user_id<>?"
         return self._conn.execute(sql, (str(asn), before.timestamp(), exclude_user)).fetchone()[0]
 
+    def asn_first_uses(self, asn: int) -> dict[str, float]:
+        """When each account first used a network (what asn_user_count and asn_users count, for any moment: read once
+        per network, not once per sign-in)."""
+        sql = "SELECT user_id, MIN(first_ts) FROM profile WHERE kind='asn' AND value=? GROUP BY user_id"
+        return {r[0]: r[1] for r in self._conn.execute(sql, (str(asn),)) if r[1] is not None}
+
     def asn_users(self, asn: int, before: datetime) -> set[str]:
         """The accounts that used a network before ``before`` (what asn_user_count counts)."""
         sql = "SELECT DISTINCT user_id FROM profile WHERE kind='asn' AND value=? AND first_ts<?"
@@ -624,9 +960,9 @@ class SignInHistory:
     # Each is asked once per run of the rules, never per sign-in.
     def device_users(self) -> list[tuple[str, str, int | None, str, int, datetime]]:
         """The activity record per device, account, network and device name: (device key - its id when it has one -,
-        user id, AS number, device name, sign-ins, first seen)."""
-        sql = ("SELECT device, user_id, json_extract(data, '$.asn'), json_extract(data, '$.device_name'), SUM(n), "
-               "MIN(first_ts) FROM activity GROUP BY 1, 2, 3, 4")
+        user id, AS number, device name, sign-ins, first seen) - from the columns and their index, once a scan has
+        given the record them (ACTIVITY_UPGRADE), else from each run's JSON."""
+        sql = DEVICE_USERS if self._activity_columns else _DEVICE_USERS_JSON
         return [(device, user_id, int(asn) if asn else None, name or "", int(n), datetime.fromtimestamp(first, timezone.utc))
                 for device, user_id, asn, name, n, first in self._conn.execute(sql)]
 

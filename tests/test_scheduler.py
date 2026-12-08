@@ -23,6 +23,9 @@ class FakePlugins:
     def interval_seconds(self, pid):
         return 3600
 
+    def again(self, pid):
+        return False
+
 
 class FakeApp:
     def __init__(self, tmp_path):

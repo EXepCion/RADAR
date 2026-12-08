@@ -55,10 +55,10 @@ class FakeApp:
         return search.signin_list(text, self.history, directory(), NOW)
 
     def thing_view(self, kind, key):
-        return search.thing_view(kind, key, self.history, directory(), self.alerts_list, [], NOW, NAMES)
+        return search.thing_view(kind, key, self.history, directory(), self.alerts_list, NOW, NAMES)
 
     def account_view(self, user_id):
-        return search.account_view(user_id, self.history, directory(), self.alerts_list, [], NOW, NAMES)
+        return search.account_view(user_id, self.history, directory(), self.alerts_list, NOW, NAMES)
 
     def search_history(self):
         return self.history
@@ -83,9 +83,6 @@ class FakeApp:
 
     def open_alert(self, a):
         self.opened.append(("alert", a.id))
-
-    def open_incident(self, incident_id):
-        self.opened.append(("incident", incident_id))
 
     def open_account_in_entra(self, user_id):
         self.opened.append(("entra", user_id))
@@ -363,12 +360,12 @@ def test_cards_with_nothing_in_them_are_one_line(root, history):
         quiet.close()
 
 
-def test_the_app_remembers_what_was_opened_and_opens_on_what_needs_attention(monkeypatch):
+def test_the_app_remembers_what_was_opened(monkeypatch):
     from radar.app import App
 
     app = App()
     try:
-        assert app.start_page() == "search" and app.opened_last() == []                  # nothing open: the search
+        assert app.opened_last() == []
         for i in range(8):
             app.remember_opened("account", f"u{i}", f"Account {i}", "line")
         app.remember_opened("account", "u3", "Account 3", "line")
@@ -547,23 +544,27 @@ def test_what_was_found_is_laid_out_as_designed(root, history):
         host.destroy()
 
 
-def test_an_account_with_an_open_incident_shows_it_and_a_page_that_cannot_be_drawn_says_so(root, history, caplog, monkeypatch):
+def test_an_open_alert_that_follows_on_says_from_what_and_a_page_that_cannot_be_drawn_says_so(root, history, caplog, monkeypatch):
     from radar.alerts import ACTIVE, Alert
-    from radar.incidents import Incident
 
     usual(history)
     found = Alert(id=7, key="k", plugin_id="signin_threats", rule_id="new_country", severity=Severity.HIGH, title="Sign-in from a new country: Brazil",
                   summary="", recommendation="", fields={"User": "alice@contoso.com"}, evidence=[], links=[], occurred_at=T0, first_seen=T0,
                   last_seen=T0, status=ACTIVE, score=80, factors=[(40, "New country for the account")], subjects=["alice@contoso.com"])
-    incident = Incident(id="i1", alerts=[found], accounts=["alice@contoso.com"], addresses=[], first=T0, last=T0, severity=Severity.HIGH,
-                        open=True, stage=0, title="Alice Example: a new country", own=1)
     host, app, p, _went = account(root, history, [found])
     try:
-        app.account_view = lambda user_id: search.account_view(user_id, history, directory(), [found], [incident], NOW, NAMES)
+        follows = f'follows on from "Password right, MFA not completed…", {timefmt.stamp(T0)}'
+
+        def view(user_id):
+            v = search.account_view(user_id, history, directory(), [found], NOW, NAMES)
+            v.follows = {found.id: follows}
+            return v
+
+        app.account_view = view
         p.load(wait=True)
         root.update()
-        assert p.ready and shown_in(p.top, "Alice Example: a new country", "Incident · 1 of 1 alert open")
-        assert not shown_in(p.top, "New country for the account")     # (its reasons stand in the incident's own window)
+        assert p.ready and shown_in(p.top, "Sign-in from a new country: Brazil", follows, "Alert · " + timefmt.stamp(T0))
+        assert not shown_in(p.top, "New country for the account")     # (its reasons stand in its own window)
         # whatever goes wrong while the page is drawn: it says so and stops waiting
         from radar.ui.account import AccountPage
         monkeypatch.setattr(AccountPage, "_summary", lambda self: 1 / 0)

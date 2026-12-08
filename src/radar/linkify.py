@@ -69,6 +69,9 @@ NAME_FIELD_KINDS = {
 HIDDEN_PREFIX = "_"
 #: the id of the device named in the same fields / row (several devices can share a name)
 DEVICE_ID_FIELD = "_Device ID"
+#: the service principal id(s) of the application named in the APP_FIELD of the same fields (comma separated):
+#: several applications can share a name - an attacker's made to look like the organisation's own
+APP_ID_FIELD, APP_FIELD = "_App ID", "App"
 _NOT_NAMES = {"", "-", "unknown", "(blank)", "none", "n/a", "all users", "one user", "yes", "no"}
 _REST = re.compile(r"\.\.\. \(\+\d+ more\)")  # the end of a list cut_list shortened: no name
 
@@ -123,12 +126,23 @@ def _name_tokens(text: str, kind: str) -> list[Entity]:
 
 def find_entities(text: str, field: str = "", context: dict | None = None) -> list[Entity]:
     """Clickable entities in ``text`` (a value of ``field``), sorted by position and not overlapping.
-    ``context``: the fields / row the value stands in - a device named there is looked up by the id given there."""
+    ``context``: the fields / row the value stands in - a device named there is looked up by the id given there, the
+    application of its APP_FIELD by its id (APP_ID_FIELD: when it gives one)."""
     found = _find_entities(text, field)
     device_id = str((context or {}).get(DEVICE_ID_FIELD) or "").strip()
     if device_id and sum(e.kind == "device" for e in found) == 1:
         found = [Entity(e.kind, e.value, e.start, e.end, device_id) if e.kind == "device" else e for e in found]
+    ids, app = app_ids(context), str((context or {}).get(APP_FIELD) or "").strip().lower()
+    if len(ids) == 1 and app:
+        found = [Entity(e.kind, e.value, e.start, e.end, ids[0]) if e.kind == "app" and e.value.strip().lower() == app
+                 else e for e in found]
     return found
+
+
+def app_ids(fields: dict | None) -> tuple[str, ...]:
+    """The service principal ids the fields give the application of their APP_FIELD (APP_ID_FIELD), lower case."""
+    value = str((fields or {}).get(APP_ID_FIELD) or "")
+    return tuple(sorted({p.strip().lower() for p in value.split(",") if p.strip()}))
 
 
 def _find_entities(text: str, field: str = "") -> list[Entity]:
@@ -148,7 +162,7 @@ def _find_entities(text: str, field: str = "") -> list[Entity]:
         if not any(start < e.end and e.start < end for e in found):
             found.append(Entity(kind, text[start:end], start, end))
 
-    for m in _URL.finditer(text):
+    for m in _URL.finditer(text) if f not in NAME_FIELD_KINDS else ():  # (in a name, an address is part of the name)
         add("url", m.start(), m.end() - len(m.group()) + len(m.group().rstrip(".,;:")))
     for m in _EMAIL.finditer(text):
         add("user", m.start(), m.end())
@@ -202,18 +216,17 @@ ACTIONS: dict[str, list[tuple[str, str]]] = {
     "permission": [("What this permission allows (Microsoft Learn)", "permission_docs")],
     "ip": [("Look up IP reputation (AbuseIPDB)", "abuseipdb"), ("IP owner and location (ipinfo.io)", "ipinfo")],
     "asn": [("Network owner (ipinfo.io)", "asn")],
-    "url": [("Open link", "url")],
+    "url": [],  # an address in what the tenant or a sign-in wrote: copied, never opened (RADAR's own links are buttons)
     "signin": [("View sign-in log entry", "view_signin")],
     "audit": [("View audit log entry", "view_audit")],
     "correlation": [("View the audit entries of this operation", "view_correlation")],
     "tenant": [("Which organisation is this tenant?", "tenant"), ("Cross-tenant access settings (Entra)", "xtenant")],
     "partner": [("Cross-tenant access settings (Entra)", "xtenant")],
     "alert": [("Open this alert", "open_alert")],
-    "incident": [("Show this incident", "open_incident")],
     "guid": [("Find this ID in Entra", "find_id")],
     "id": [],
 }
-IN_APP_ACTIONS = {"view_signin", "view_audit", "view_correlation", "open_alert", "open_incident"}
+IN_APP_ACTIONS = {"view_signin", "view_audit", "view_correlation", "open_alert"}
 #: what a directory lookup of an unknown ID opens, by the kind of object found
 PRIMARY_ACTION = {"user": "user", "app": "app", "group": "group", "device": "device", "policy": "policy",
                   "tenant": "tenant", "role": "role_docs", "application": "app_registration"}
@@ -232,7 +245,6 @@ def static_url(entity: Entity, action: str) -> str:
     """URL of an action that needs no directory lookup ('' if it needs one or is not a link)."""
     v = entity.value.strip()
     return {
-        "url": v,
         "abuseipdb": f"https://www.abuseipdb.com/check/{quote(v)}",
         "ipinfo": f"https://ipinfo.io/{quote(v)}",
         "asn": f"https://ipinfo.io/{quote(v.upper())}",

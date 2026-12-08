@@ -84,7 +84,7 @@ class DataAge(ttk.Frame):
         self.button.bind("<Leave>", lambda _e: self.button.configure(cursor=""), add="+")
         self.button.pack(side=button_side)
         holder.pack(side=button_side, fill="y", padx=(px(10), 0) if button_side == "left" else (0, px(10)))
-        self.bind("<Destroy>", lambda e: self._stop() if e.widget is self else None, add="+")
+        self.bind("<Destroy>", lambda e: self._gone() if e.widget is self else None, add="+")
         self.bind("<<ThemeChanged>>", lambda _e: self._draw_icon(), add="+")
         self._paint()
         self._tick()
@@ -229,6 +229,12 @@ class DataAge(ttk.Frame):
         if self.phase == "done":
             self.phase = "idle"
             self._draw_icon()
+
+    def _gone(self) -> None:
+        """Destroyed: no more ticks, and its own images go now, on the Tk thread (not left to the cycle collector)."""
+        self._stop()
+        self._frames.clear()
+        self._photo = None
 
     def _stop(self) -> None:
         self._cancel_anim()

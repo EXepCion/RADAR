@@ -29,6 +29,8 @@ CORE_DEFAULTS: dict[str, Any] = {
         "paused": False,
         "tick_seconds": 30,
         "startup_delay_seconds": 20,
+        # a scan that runs longer than this is said - in the log and as a reminder, with where it is (0: never)
+        "scan_warn_minutes": 30,
         "notify_min_severity": "low",
         "play_sound": True,
         "respect_system_mute": True,
@@ -70,7 +72,12 @@ def deep_fill(target: dict, defaults: dict) -> bool:
 
 
 class ConfigManager:
-    """Thread-safe access to config.json. Every setter persists immediately.
+    """Thread-safe access to config.json. Every setter persists immediately - on top of what was saved into the file
+    by hand meanwhile, never over it.
+
+    A file that cannot be read (a slip in an edit, a damaged file) is left as it is: nothing is written into it until
+    it can be read again (``last_error`` says why). Meanwhile the values read last are used - at start, when there are
+    none, the defaults, in memory only (``defaults_only``).
 
     ``read_only``: for a second process (the live map). It reads the file and follows its changes, but never repairs,
     moves or writes it - an invalid file (being edited) leaves it with the values it read last. Only the tray app
@@ -83,7 +90,9 @@ class ConfigManager:
         self._data: dict[str, Any] = {}
         self._mtime: int | None = None
         self._plugin_defaults: dict[str, dict[str, Any]] = {}  # plugin id -> its section as declared (ensure_plugin)
-        self.last_error: str | None = None
+        self.last_error: str | None = None  # why the file cannot be read (None: it can)
+        self.defaults_only = False  # it could not be read at start: the defaults are used, in memory only
+        self._unseen = False  # values read by the way (get/set) that reload_if_changed has not reported yet
         self.load()
 
     # ------------------------------------------------------------------ io
@@ -94,7 +103,8 @@ class ConfigManager:
             return None
 
     def load(self) -> bool:
-        """(Re)load from disk. Returns False if the file was invalid and was not applied."""
+        """(Re)load from disk. Returns False if the file could not be read: it is left as it is, and the values read
+        last stay in use - at start the defaults, in memory only (see the class)."""
         with self._lock:
             data: dict[str, Any] = {}
             if self.path.exists():
@@ -102,22 +112,16 @@ class ConfigManager:
                     data = json.loads(self.path.read_text(encoding="utf-8-sig"))
                     if not isinstance(data, dict):
                         raise ValueError("the top level must be a JSON object")
-                    self.last_error = None
                 except (OSError, ValueError) as exc:
-                    self.last_error = f"config.json is invalid: {exc}"
-                    log.error(self.last_error)
+                    if str(exc) != self.last_error:
+                        log.error("config.json cannot be read: %s", exc)
+                    self.last_error = str(exc)
                     self._mtime = self._stat()
-                    if self._data or self.read_only:
-                        if not self._data:  # a reader that never saw it valid: the defaults, in memory only
-                            self._data = copy.deepcopy(CORE_DEFAULTS)
-                        return False  # keep running with the last good configuration
-                    backup = self.path.with_name(f"config.invalid-{time.strftime('%Y%m%d-%H%M%S')}.json")  # not a shown time: a file name
-                    try:
-                        os.replace(self.path, backup)
-                        log.error("Moved invalid configuration to %s and recreated defaults", backup)
-                    except OSError:
-                        pass
-                    data = {}
+                    if not self._data:  # nothing was read yet: the defaults, in memory only
+                        self._data = copy.deepcopy(CORE_DEFAULTS)
+                        self.defaults_only = not self.read_only
+                    return False  # keep running with the last good configuration
+            self.last_error, self.defaults_only = None, False
             changed = deep_fill(data, CORE_DEFAULTS) | self._fill_plugins(data)
             self._data = data
             if (changed or not self.path.exists()) and not self.read_only:
@@ -145,11 +149,14 @@ class ConfigManager:
         return changed
 
     def _save_locked(self) -> None:
-        if self.read_only:
-            return  # (a reader never writes)
+        if self.read_only or self.last_error:
+            return  # (a reader never writes; a file that cannot be read is left as it is)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as fh:  # on the disk before it replaces the file (a power cut ...)
+            fh.write(json.dumps(self._data, indent=2, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
         for attempt in range(5):
             try:
                 os.replace(tmp, self.path)
@@ -165,16 +172,56 @@ class ConfigManager:
             self._save_locked()
 
     def reload_if_changed(self) -> bool:
-        """Reload when the file was edited externally. Returns True if new values were applied."""
+        """Reload when the file was edited externally - and, while it cannot be read, try again. Returns True if new
+        values were applied (also those a get or set read on the way since the last call)."""
+        with self._lock:
+            unseen, self._unseen = self._unseen, False
+            mtime = self._stat()
+            if mtime is None:
+                self._gone_locked()
+            elif mtime != self._mtime or self.last_error:
+                if mtime != self._mtime:
+                    log.info("config.json changed on disk, reloading")
+                return self.load() or unseen
+            return unseen
+
+    def _gone_locked(self) -> None:
+        """The file that could not be read was deleted: there is nothing left to keep as it is - what is in use (at
+        start: the defaults) is written again."""
+        if self.last_error and not self.read_only and not self.path.exists():
+            log.info("config.json that could not be read was deleted: the settings in use are written again")
+            self.last_error, self.defaults_only = None, False
+            self._save_locked()
+
+    def set_aside(self) -> Path | None:
+        """The file that cannot be read is kept as config.invalid-<time>.json, and the values in use (at start: the
+        defaults) are written in its place. Returns where it was kept (None: nothing to set aside)."""
+        with self._lock:
+            if self.read_only or not self.last_error:
+                return None
+            kept = self.path.with_name(f"config.invalid-{time.strftime('%Y%m%d-%H%M%S')}.json")  # not a shown time: a file name
+            if self.path.exists():
+                os.replace(self.path, kept)
+            self.last_error, self.defaults_only = None, False
+            self._save_locked()
+            return kept
+
+    def _catch_up_locked(self) -> None:
+        """What was saved into the file by hand and not read yet is read before a value is read or written: what RADAR
+        writes goes on top of it, never over it."""
+        if self.read_only:
+            return
         mtime = self._stat()
-        if mtime is not None and mtime != self._mtime:
+        if mtime is None:
+            self._gone_locked()
+        elif mtime != self._mtime:
             log.info("config.json changed on disk, reloading")
-            return self.load()
-        return False
+            self._unseen |= self.load()
 
     # ------------------------------------------------------------- access
     def get(self, *path: str, default: Any = None) -> Any:
         with self._lock:
+            self._catch_up_locked()
             node: Any = self._data
             for part in path:
                 if not isinstance(node, dict) or part not in node:
@@ -186,6 +233,7 @@ class ConfigManager:
         if not path:
             raise ValueError("path required")
         with self._lock:
+            self._catch_up_locked()
             node = self._data
             for part in path[:-1]:
                 nxt = node.get(part)
@@ -205,6 +253,7 @@ class ConfigManager:
         }
         with self._lock:
             self._plugin_defaults[plugin.id] = defaults  # (a reload that finds the section gone puts it back)
+            self._catch_up_locked()
             plugins = self._data.setdefault("plugins", {})
             if not isinstance(plugins, dict):
                 plugins = self._data["plugins"] = {}

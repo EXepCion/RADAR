@@ -118,6 +118,9 @@ def test_scheduler_reports_the_end_of_a_requested_scan():
         def interval_seconds(self, pid):
             return 600
 
+        def again(self, pid):
+            return False
+
     class App:
         stop_event = threading.Event()
         paused = True  # a requested scan runs even while paused

@@ -25,6 +25,7 @@ Pure functions; used by the live map (the detection rules do not use this yet).
 """
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -94,6 +95,7 @@ def device_label(s: SignIn) -> str:
     return f"{kind} ({what})" if what else kind
 
 
+@functools.lru_cache(maxsize=1 << 16)  # (asked for every sign-in a scan judges, of a few thousand addresses)
 def prefix(ip: str) -> str:
     """The network an address belongs to for 'same Wi-Fi' purposes: IPv4 /24, IPv6 /64."""
     try:

@@ -152,39 +152,45 @@ def _unzoned(widget):
     return sorted({t for text in _shown(widget) for t in timefmt.unzoned(text)})
 
 
-def _example_alerts():
-    """Alerts with times in every place a rule or the store writes one: evidence rows, fields, reasons, responses."""
-    import test_incidents as ti
+ANNA, BEA, CARL = "anna@contoso.com", "bea@contoso.com", "carl@contoso.com"
+ADDRESS = {"Known attacker address": "203.0.113.77 - a stolen session (anna@contoso.com, 08.11. 10:00 UTC+1)"}
 
+
+def _example_alerts():
+    """Alerts with times in every place a rule or the store writes one: evidence rows, fields, reasons, responses -
+    and steps that follow on from each other (the line under a reminder, the story in the details)."""
     from radar.__main__ import _demo_findings
-    from radar.plugin_api import Finding, Severity
+    from radar.plugin_api import Finding, ProofKey, Severity
 
     now = datetime.now(timezone.utc)
     stamp = timefmt.stamp(now - timedelta(hours=3))
-    rows = [{"Time": timefmt.sortable(now - timedelta(hours=h), seconds=True), "User": ti.ANNA, "Application": "Office 365",
+    rows = [{"Time": timefmt.sortable(now - timedelta(hours=h), seconds=True), "User": ANNA, "Application": "Office 365",
              "IP address": "203.0.113.77", "Location": "Lyon, FR", "Result": "Success",
              "_created": (now - timedelta(hours=h)).isoformat()} for h in (3, 2)]
+    session = [ProofKey("session", "6b1d2f30-4c5e-4a7b-9d8c-0000000000f3", None, False, "sign-in")]
 
-    def alert(key, rule, score, days, user=ti.ANNA, **fields):
-        f = ti.alert(key, rule, score, days, user=user, **fields)
-        f.occurred_at = now - timedelta(days=days)
-        f.evidence = rows
-        f.factors = [(score, f"The person reported an MFA prompt as not theirs ({stamp}): the password is known")]
-        f.summary = f"Seen at {timefmt.clock(now)}; MFA at {timefmt.clock(now - timedelta(hours=1))} from Lyon, FR."
-        f.fields = {**f.fields, "Changes": f"{stamp} User registered Passkey", "Data as of": timefmt.sortable(now)}
-        return f
+    def alert(key, rule, score, days, user=ANNA, keys=(), **fields):
+        sev = Severity.HIGH if score >= 70 else Severity.MEDIUM if score >= 45 else Severity.LOW if score >= 25 else Severity.INFO
+        return Finding(key=key, rule_id=rule, severity=sev, score=score, title=f"{rule}: {user}", subjects=[user],
+                       occurred_at=now - timedelta(days=days), evidence=rows, keys=list(keys),
+                       factors=[(score, f"The person reported an MFA prompt as not theirs ({stamp}): the password is known")],
+                       summary=f"Seen at {timefmt.clock(now)}; MFA at {timefmt.clock(now - timedelta(hours=1))} from Lyon, FR.",
+                       fields={"User": user, **fields, "Changes": f"{stamp} User registered Passkey",
+                               "Data as of": timefmt.sortable(now)})
 
-    findings = [alert("a1", "password_not_completed", 75, 3, **ti.ADDRESS), alert("b1", "mfa_change", 40, 2, user=ti.BEA, **ti.ADDRESS),
-                alert("c1", "new_country", 45, 2, user=ti.CARL), alert("c2", "legacy_auth", 30, 1, user=ti.CARL),
-                alert("lone", "risky_signin", 80, 0.2, user="dora@contoso.com")]
-    revoked = Finding(key="rev", rule_id="session_revocations", severity=Severity.INFO, score=0, title=f"Sessions revoked: {ti.CARL}",
-                      occurred_at=now - timedelta(hours=1), fields={"Account": ti.CARL, "Initiated by": "admin@contoso.com"},
-                      signal="sessions_revoked")
+    findings = [alert("a1", "password_not_completed", 75, 3, **ADDRESS), alert("b1", "mfa_change", 40, 2, user=BEA, **ADDRESS),
+                alert("c1", "new_country", 45, 2, user=CARL), alert("c2", "legacy_auth", 30, 1, user=CARL),
+                alert("lone", "risky_signin", 80, 0.2, user="dora@contoso.com"),
+                alert("e1", "password_not_completed", 50, 0.3, user="erik@contoso.com", keys=session),
+                alert("e2", "aitm_replay", 80, 0.25, user="erik@contoso.com", keys=session),
+                alert("e0", "aitm_replay", 70, 5, user="erik@contoso.com")]
+    revoked = Finding(key="rev", rule_id="session_revocations", severity=Severity.INFO, score=0, title=f"Sessions revoked: {CARL}",
+                      occurred_at=now - timedelta(hours=1), fields={"Account": CARL, "Initiated by": "admin@contoso.com"},
+                      signal="sessions_revoked", subjects=[CARL])
     return findings + _demo_findings(), [revoked]
 
 
 def test_no_window_shows_a_clock_time_without_its_zone(app, root):  # noqa: F811
-    from radar import chains, incidents
     from radar.ui import freshness
     from radar.ui.main import SECTIONS, SETTINGS_PAGES
     from radar.ui.reminder import ReminderWindow
@@ -193,7 +199,6 @@ def test_no_window_shows_a_clock_time_without_its_zone(app, root):  # noqa: F811
     app.reminders = ReminderWindow(root, app)
     app.alerts.ingest("signin_threats", findings)
     app.alerts.ingest("directory_audit", signals)
-    app._update_chains()
     app.last_scan = datetime.now(timezone.utc)
     problems = {}
 
@@ -211,8 +216,6 @@ def test_no_window_shows_a_clock_time_without_its_zone(app, root):  # noqa: F811
             win.show(key)
             settle(root, 20)
             look(f"page {key}", win.top)
-        win.page("incidents").show_filter("all")
-        look("page incidents, all", win.top)
         for key, _label in SETTINGS_PAGES:
             win.show("settings", key)
             look(f"settings {key}", win.top)
@@ -224,6 +227,8 @@ def test_no_window_shows_a_clock_time_without_its_zone(app, root):  # noqa: F811
             app.reminders.tree.selection_set(row)
             app.reminders._update_header()
             look(f"reminders, {row}", app.reminders.top)
+        # (the steps that follow on from each other: one row with the line under it, and the story in the details)
+        assert any("follows on from" in str(note) for note in app.reminders._notes.values()), app.reminders._notes
         # the details of every alert (also the dismissed and logged ones), with every evidence row shown below it
         for alert in app.alerts.recent():
             app.reminders.open_details(alert)
@@ -235,20 +240,10 @@ def test_no_window_shows_a_clock_time_without_its_zone(app, root):  # noqa: F811
                     details._show_row()
                     look(f"details of {alert.rule_id}, row", details.top)
             details.top.destroy()
-        # every incident in its own window, with every alert of it selected once
-        now = datetime.now(timezone.utc)
-        for inc in incidents.group(app.alerts.since(now - timedelta(days=31)), now):
-            assert app.open_incident(inc.id)
-            window = app._incident_windows[inc.id]
-            for iid in window.steps.get_children(""):
-                window.steps.selection_set(iid)
-                window._step_selected()
-                look(f"incident {inc.title[:30]}", window.top)
-            window.top.destroy()
         # the age of live data, for today's data and for older
+        now = datetime.now(timezone.utc)
         for as_of in (now, now - timedelta(days=3)):
             assert timefmt.unzoned(freshness.stamp(as_of)) == [] and timefmt.unzoned(freshness.describe(as_of, False)) == []
-        assert any(a.plugin_id == chains.CHAIN_PLUGIN for a in app.alerts.recent())      # (a chain was among them)
     finally:
         app.reminders.top.destroy()
     assert not problems, "clock times shown without their zone:\n" + "\n".join(f"  {k}: {v}" for k, v in problems.items())

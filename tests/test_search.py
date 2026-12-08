@@ -103,8 +103,8 @@ def test_several_words_must_all_occur(history):
 
 
 # ------------------------------------------------------------------------------------------- one account
-def view(history, alerts=(), incidents=()):
-    return search.account_view("u1", history, directory(), list(alerts), list(incidents), NOW, NAMES)
+def view(history, alerts=()):
+    return search.account_view("u1", history, directory(), list(alerts), NOW, NAMES)
 
 
 def test_the_head_says_who_the_account_is(history):
@@ -221,7 +221,7 @@ def test_a_sign_in_that_stopped_at_the_mfa_prompt_is_shown_unless_one_that_worke
     worth = {w.label: (w.count, sorted(w.ids)) for w in v.worth}
     assert worth["Stopped at the MFA prompt, nothing followed"] == (3, ["enrol", "stopped1", "stopped2"])
     # ... on the page about the address it came from, where it stands under what the address is seen with
-    address = search.thing_view("address", AWAY["ip"], history, directory(), [], [], NOW, NAMES)
+    address = search.thing_view("address", AWAY["ip"], history, directory(), [], NOW, NAMES)
     assert any(ln.what == "Office 365 · stopped at the MFA prompt, 2 times in 1 minute" for ln in address.timeline)
     assert ("Stopped at MFA", 2) in [(e.name, e.count) for k in address.habits if k.label == "Results" for e in k.entries]
     assert any(w.label == "Stopped at the MFA prompt, nothing followed" and w.count == 2 for w in address.worth)
@@ -275,7 +275,7 @@ def moves(*signins, settings=None):
     h = SignInHistory(":memory:")
     h.add(list(signins))
     try:
-        return search.account_view("u1", h, directory(), [], [], NOW, NAMES, settings=settings).movement
+        return search.account_view("u1", h, directory(), [], NOW, NAMES, settings=settings).movement
     finally:
         h.close()
 
@@ -353,5 +353,5 @@ def test_the_list_of_sign_ins_a_search_found(history):
 
 
 def test_an_account_radar_has_never_seen_is_still_a_page(history):
-    v = search.account_view("nobody", history, directory(), [], [], NOW, NAMES)
+    v = search.account_view("nobody", history, directory(), [], NOW, NAMES)
     assert v.title == "nobody" and v.facts == [] and v.timeline == [] and v.habits == [] and v.worth == []

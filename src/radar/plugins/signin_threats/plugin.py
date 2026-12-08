@@ -2,20 +2,24 @@
 from __future__ import annotations
 
 from ... import timefmt
+import contextlib
 import dataclasses
 import json
+import logging
+import math
+import time
 from datetime import datetime, timedelta
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
-from ... import account_events, linkify, tenant_settings
-from ...graph import GraphError, page_cut
+from ... import account_events, linkify, stacks, tenant_settings
+from ...graph import MAX_STREAMS, Chain, Downloader, GraphError, page_cut, page_more
 from ...plugin_api import Finding, OperationCancelled, Plugin, PluginContext, Rule, StagedState
-from . import apps, enrolment, indicators, netintel, overview, registrations, rules
-from .accounts import AccountDirectory, sync_directory
+from . import apps, enrolment, indicators, netintel, overview, proofkeys, registrations, rules
+from .accounts import AccountDirectory, read_missing, sync_directory
 from .asnames import AsnNameResolver
-from .history import SignInHistory
+from .history import SignInHistory, TimeLimit
 from .models import AccountChange, SignIn, graph_time, parse_time
-from .rules import RULES, RuleContext
+from .rules import RULES, RuleContext, RuleDef
 
 ENROLMENT_STATE = "enrolments"  # sign-ins of the enrolment service: proven ones, and those still waiting
 REGISTRATION_STATE = "registrations"  # sign-ins to the registration service still waiting for their audit entry
@@ -29,6 +33,22 @@ EVENT_TYPES = ("interactiveUser", "nonInteractiveUser", "servicePrincipal", "man
 DATA_AS_OF = "data_as_of"  # state key: start of the last complete scan
 RULE_FAILURES = "rule_failures"  # state key: rule id -> scans in a row the rule failed in
 RULE_GIVE_UP = 3  # ... from this many on, a scan is complete without it (it is still tried, and the user is told)
+RULE_TIMEOUTS = "rule_timeouts"  # state key: rule id -> scans in a row the rule ran out of time in
+# ... the first time, the next scan judges the same sign-ins again; from the second time in a row on, a scan is complete
+# without it: those sign-ins are not judged by it (it is tried again on the next scan's, and the user is told)
+TIMEOUT_GIVE_UP = 2
+# state key: scans in a row in which a check or step ran out of time (any of them) - from TIMEOUT_GIVE_UP on, whatever
+# runs out of time is given up, so that checks out of time in turn do not keep every scan incomplete
+TIMEOUT_SCANS = "timeout_scans"
+# what is done after the checks with their findings, with a check's time and counted as a check is when it runs out of
+# it (_step_timed): step id -> the name the user is told
+STEPS = {"attacker_addresses": "Known attacker addresses", "proof_keys": "What ties alerts together"}
+STEP_TIMEOUTS = "step_timeouts"  # state key: step id -> scans in a row the step ran out of time in
+# the checks run at most this many times in one scan: again when the attacker addresses it proved count against its own
+# later sign-ins (indicators.counted) - as they would in a later scan
+JUDGE_PASSES = 3
+# state key: what the account read could not read (the words before " (") -> scans in a row; told from the second on
+ACCOUNT_UNREAD = "account_unread"
 # accounts the copy calls disabled that are checked with Entra in one scan before a rule says so (one request each);
 # should there ever be more, the rest are judged by the copy, as before
 RECHECK_MAX = 20
@@ -37,6 +57,86 @@ RECHECK_MAX = 20
 # {"copy": when that copy was read, "signins": {account id: [sign-in as JSON, ...]}} - at most WAIT_MAX per account
 DISABLED_UNKNOWN = "disabled_unknown"
 WAIT_MAX = 50
+
+
+def _number(settings: dict, key: str, default: float) -> float:
+    """A number setting, never below 0 (what is not a number counts as the default)."""
+    try:
+        return max(0.0, float(settings.get(key, default)))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+# A time slice of a download is never shorter than this: a shorter range is read in fewer slices (under ten minutes:
+# in one) - each slice costs a request of its own, and a few minutes of sign-ins are seldom more than a page.
+SLICE_MIN = timedelta(minutes=5)
+
+
+def _slices(since: datetime, now: datetime, streams: int) -> list[tuple[datetime, datetime | None]]:
+    """``since`` up to ``now`` in ``streams`` equal time slices, the oldest first - fewer when a slice would be shorter
+    than SLICE_MIN. The newest has no end: what arrives while the scan reads is read with it, as by one stream. The
+    bounds between them are whole seconds, as Graph is asked (graph_time)."""
+    n = max(1, min(int(streams), int((now - since) / SLICE_MIN)))
+    step = (now - since) / n
+    edges = [since] + [(since + step * k).replace(microsecond=0) for k in range(1, n)]
+    return [(edges[k], edges[k + 1] if k + 1 < n else None) for k in range(n)]
+
+
+def _joined(gaps: list[list]) -> list[list]:
+    """Periods [start, end, why] that touch or overlap made one (the earliest first); "time" is the why of one that
+    holds any."""
+    out: list[list] = []
+    for start, end, why in sorted(gaps, key=lambda g: g[0]):
+        if out and start <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], end)
+            out[-1][2] = "time" if "time" in (out[-1][2], why) else why
+        else:
+            out.append([start, end, why])
+    return out
+
+
+# why a part of the sign-ins was not read (Chain.stopped): said in the log when it is noted as owed
+NOT_READ = {"time": "the scan's time for reading was used up", "pages": "more than one scan reads at once"}
+# the kinds of sign-ins, as the user is told about them
+KINDS = {"interactiveUser": "sign-ins by hand", "nonInteractiveUser": "background sign-ins",
+         "servicePrincipal": "sign-ins of applications", "managedIdentity": "sign-ins of managed identities"}
+
+
+@dataclasses.dataclass
+class _Outcome:
+    """How one check went: what it found, the seconds it took, whether its time ran out - and the TimeLimit that
+    stopped it, when it did not catch that itself -, or what else it failed with."""
+
+    found: list[Finding]
+    seconds: float
+    timed_out: bool = False
+    stopped: TimeLimit | None = None
+    error: Exception | None = None
+
+
+def _run_rule(rule: RuleDef, rc: RuleContext, history: SignInHistory, limit: float) -> _Outcome:
+    """Run one check within ``limit`` seconds (0: no limit). It ran out of time when the limit stopped it - also when
+    it caught that and went on, or failed because of it: what it reports then is not all it would have found."""
+    started = time.perf_counter()
+    try:
+        with history.time_limit(limit):
+            found = list(rule.evaluate(rc))
+    except TimeLimit as exc:
+        return _Outcome([], time.perf_counter() - started, True, stopped=exc)
+    except Exception as exc:  # noqa: BLE001 - counted by the caller
+        return _Outcome([], time.perf_counter() - started, history.timed_out, error=None if history.timed_out else exc)
+    if history.timed_out:
+        return _Outcome([], time.perf_counter() - started, True)
+    return _Outcome(found, time.perf_counter() - started)
+
+
+def _rule_place(exc: BaseException) -> str:
+    """Where a check was when its time ran out: the innermost frame of its own code - not the history or its stand-in
+    (they only carry out what it asked), not Python's library -, e.g. 'session_theft, rules.py:1998'."""
+    for f in stacks.of_exception(exc):
+        if not (f.library or f.file == "history.py" or f.qualname.startswith("_Without.")):
+            return str(f)
+    return ""
 
 
 class SignInThreatsPlugin(Plugin):
@@ -61,7 +161,9 @@ class SignInThreatsPlugin(Plugin):
         "non_interactive_initial_hours": 2,
         # After the PC was off: the first scan reads the last hours at once (non_interactive_max_catchup_hours), the
         # scans after it read what lies before, newest first, backlog_pages_per_run pages (of 1000) each time - up
-        # to non_interactive_backlog_days back (0 = what is older than the catch-up hours is skipped).
+        # to non_interactive_backlog_days back (0 = what is older than the catch-up hours is skipped). The same for
+        # what a scan had no time or pages for - never less than the catch-up hours; sign-ins by hand are always read
+        # afterwards, back to retention_days (Entra keeps 30).
         "non_interactive_max_catchup_hours": 6,
         "non_interactive_backlog_days": 7,
         "backlog_pages_per_run": 30,
@@ -72,6 +174,23 @@ class SignInThreatsPlugin(Plugin):
         # for impossible_travel / new_country (they look back up to 24 h).
         "non_interactive_retention_hours": 3,
         "max_pages_per_run": 400,
+        # how a scan reads the new sign-ins (after the scan before it, and the catch-up after RADAR was off): the time
+        # range in this many equal slices at once, each by a stream of its own (1 = in one, as before; 4 at most -
+        # Microsoft answers more at once with "too many requests"). The very first scan reads its baseline in one.
+        "download_streams": 3,
+        # the seconds one scan reads sign-ins for at most - the new ones of each kind, then what is owed (0 = no limit):
+        # what it has not read by then is owed and read by the scans after it, the newest first
+        "download_seconds_per_scan": 240,
+        # sign-ins owed for longer than this many hours: the user is told once that RADAR does not keep up (0 = never)
+        "behind_warn_hours": 6,
+        # the seconds each check of a scan has (0 = no limit): one that runs out of them is stopped where it next asks
+        # the sign-in history, and the scan goes on with the next check - its sign-ins are judged again by the next
+        # scan once, after that without it (the user is told which check and why). The same for what is done with
+        # the findings after the checks: remembering attacker addresses, recording what ties alerts together
+        "rule_timeout_seconds": 60,
+        # the sign-ins one scan judges at most (0 = all at once): a backlog - days with the PC off - is judged in
+        # portions, the oldest first, one scan right after the other (50,000 take about half a GB of memory)
+        "judge_per_scan": 50000,
         "ignore_users": [],
         "ignore_ips": [],
         "trusted_ips": [],
@@ -145,6 +264,10 @@ class SignInThreatsPlugin(Plugin):
 
     #: rule id -> a short note shown behind the rule's name in the menu (why it is inactive, what cannot be verified)
     rule_notes: dict[str, str] = {}
+    #: what the time a scan reads for is measured with (a test puts a clock of its own here)
+    clock = staticmethod(time.monotonic)
+    # this scan: scans in a row with a time-out before it (TIMEOUT_SCANS), and whether something ran out of time in it
+    _in_a_row, _timed_out = 0, False
 
     # ---------------------------------------------------------------- run
     def run(self, ctx: PluginContext) -> list[Finding]:
@@ -152,13 +275,15 @@ class SignInThreatsPlugin(Plugin):
         "unjudged" and its bookmarks are held back (StagedState) until the findings are in the alert store
         (``ctx.when_delivered``). A scan that could not judge everything commits nothing - the next one reads
         from the same place and judges what waits, again and again until it works."""
-        # (kept either way: network names looked up, and how often each rule failed - a scan that is not complete
-        # must still count, or a rule that always fails would hold every scan back for good)
-        staged = StagedState(ctx.state, direct=("asn_names", RULE_FAILURES))
+        # (kept either way: network names looked up, and how often each rule failed or ran out of time - a scan that
+        # is not complete must still count, or a rule that always fails would hold every scan back for good)
+        staged = StagedState(ctx.state, direct=("asn_names", RULE_FAILURES, RULE_TIMEOUTS, STEP_TIMEOUTS,
+                                                TIMEOUT_SCANS, ACCOUNT_UNREAD))
         inner = dataclasses.replace(ctx, state=staged)  # (the same lists: incomplete, what waits for delivery)
         judged: list[str] = []
         apps_seen: list[tuple[str, float]] = []
         findings = self._scan(inner, judged, apps_seen)
+        ctx.again = inner.again  # (a copy: what it says is passed on)
         if ctx.incomplete:
             ctx.log.warning("The scan could not judge everything (%s): nothing is ticked off, the next scan judges it again",
                             linkify.cut_list(ctx.incomplete, 300, "; "))
@@ -166,14 +291,17 @@ class SignInThreatsPlugin(Plugin):
         path = ctx.data_dir / "signins.db"
 
         def done() -> None:
+            # (in this order, so that a stop in between loses nothing: the application sign-ins are seen before their
+            # bookmark moves - read again, they are passed over -, and what was held back is written before the
+            # sign-ins are ticked off - not ticked off, they are only judged again)
             history = SignInHistory(path)
             try:
-                history.judged(judged)
                 if apps_seen:
                     apps.AppStore(history.conn).remember(apps_seen)
+                staged.commit()
+                history.judged(judged)
             finally:
                 history.close()
-            staged.commit()
 
         ctx.when_delivered(done)
         return findings
@@ -195,16 +323,7 @@ class SignInThreatsPlugin(Plugin):
             self._account_sync_error = ""
             accounts = self._accounts(ctx, now, max_age=timedelta(0) if full else None)
             learning = self._seed_patterns(ctx, history, accounts, now)
-            fetched, new = 0, []
-            owed = {t for t in self._event_types(s) if ctx.state.get(f"backlog:{t}")}  # from scans before this one
-            for event_type in self._event_types(s):
-                n, fresh = self._ingest(ctx, history, event_type, now)
-                fetched += n
-                new.extend(fresh)
-            for event_type in sorted(owed):
-                n, fresh = self._work_backlog(ctx, history, event_type, now)
-                fetched += n
-                new.extend(fresh)
+            fetched, new = self._download(ctx, history, now)
             self._refresh_incomplete(ctx, history, now)
             report_off = self._report_setting(ctx, now, force=full) == tenant_settings.OFF
             # where this scan reads the audit log from (the bookmark moves only once the findings are delivered): what
@@ -215,8 +334,11 @@ class SignInThreatsPlugin(Plugin):
                 ctx.log.info("%d sign-in(s) Entra ID Protection rated riskier after they were read: judged again",
                              history.rerated)
             # what is judged: everything stored and not judged yet - this scan's new sign-ins, and what a scan
-            # before this one stored and did not get to (it was stopped, it failed), or rated riskier since
-            keys, new = history.pending()
+            # before this one stored and did not get to (it was stopped, it failed), or rated riskier since. A backlog
+            # of days goes in portions, the oldest first: the scans after this one follow at once (ctx.again)
+            per_scan = int(_number(s, "judge_per_scan", 50000))
+            keys, new = history.pending(per_scan or None)
+            left = max(0, history.waiting() - len(keys)) if per_scan and len(keys) >= per_scan else 0
             judged.extend(keys)
 
             settled = self._settle_enrolments(ctx, history, new, now)
@@ -239,49 +361,201 @@ class SignInThreatsPlugin(Plugin):
             # disabled): worked out, and asked, before the rules say so - what is learned goes into the copy the rules
             # use. What waited in an earlier scan for that and is known now comes first.
             findings: list[Finding] = self._recheck_disabled(ctx, accounts, rc)
-            before = ctx.state.get(RULE_FAILURES)
-            failures = {k: int(v) for k, v in before.items() if ctx.rule_enabled(k)} if isinstance(before, dict) else {}
-            for rule in RULES:
-                if not ctx.rule_enabled(rule.meta.id) or (rule.meta.id == "mfa_report" and report_off) \
-                        or rule.meta.id == "hostile_reuse":
-                    continue
-                try:
-                    findings.extend(rule.evaluate(rc))
-                    failures.pop(rule.meta.id, None)
-                except Exception as exc:
-                    ctx.log.exception("Rule %s failed", rule.meta.id)
-                    failures[rule.meta.id] = failures.get(rule.meta.id, 0) + 1
-                    if failures[rule.meta.id] >= RULE_GIVE_UP:  # it failed in the scans before too: the rest goes on
-                        ctx.failing.append(f"the check '{rule.meta.name}' ({type(exc).__name__}: {exc})"[:200])
-                    else:
-                        ctx.incomplete.append(f"the rule '{rule.meta.name}' ({rule.meta.id}) failed: {type(exc).__name__}: {exc}"[:200])
-            if failures != (before if isinstance(before, dict) else {}):
-                ctx.state.set(RULE_FAILURES, failures)
+            rechecked = list(findings)
+            limit = _number(s, "rule_timeout_seconds", 60)
+            by_rule: dict[str, list[Finding]] = {}
+            findings.extend(self._judge(ctx, rc, history, limit, report_off, by_rule))
             if ctx.failing:
                 ctx.log.warning("Judged without what keeps failing: %s", linkify.cut_list(ctx.failing, 300, "; "))
-            try:  # what these findings prove about attacker addresses is remembered and used from here on
-                marked = indicators.apply(rc, findings, reuse=ctx.rule_enabled("hostile_reuse"))
-                if marked:
-                    ctx.log.info("%d attacker address(es) remembered: %s", len({m.value for m in marked}),
-                                 linkify.cut_list(sorted({f"{m.value} ({m.source})" for m in marked}), 300))
-            except Exception:
-                ctx.log.exception("Attacker addresses could not be worked out")
+            stopped: TimeLimit | None = None
+            marked: list[indicators.Indicator] = []
+            for passes in range(1, JUDGE_PASSES + 1):
+                before = indicators.counted(rc)
+                try:  # what these findings prove about attacker addresses is remembered and used from here on
+                    with history.time_limit(limit):
+                        marked = indicators.apply(rc, findings, reuse=ctx.rule_enabled("hostile_reuse"))
+                except TimeLimit as exc:  # (the alerts go out without it; counted and said as a check's time-out is)
+                    stopped = exc
+                    break
+                except Exception:
+                    ctx.log.exception("Attacker addresses could not be worked out")
+                    break
+                if history.timed_out or indicators.counted(rc) == before:
+                    break
+                # what this scan proved counts against its own later sign-ins, as it would against a later scan's (and
+                # as it does when they are judged in portions): the checks judge them once more with it
+                if passes == JUDGE_PASSES:
+                    ctx.log.warning("The checks ran %d times and what they proved still counts against more of this "
+                                    "scan's sign-ins: the alerts go out as the last run found them", passes)
+                    break
+                ctx.log.info("Attacker addresses proved by this scan count against its later sign-ins: the checks "
+                             "judge them again")
+                self._judge_again(ctx, rc, history, limit, by_rule)
+                findings = rechecked + [f for found in by_rule.values() for f in found]
+            if marked:
+                ctx.log.info("%d attacker address(es) remembered: %s", len({m.value for m in marked}),
+                             linkify.cut_list(sorted({f"{m.value} ({m.source})" for m in marked}), 300))
+            if self._step_timed(ctx, "attacker_addresses", stopped is not None or history.timed_out, limit,
+                                len(findings), stopped):
+                rc.forget_reads()  # (what it was reading may be half there)
             findings = rules.fold_same_signin(findings)  # one sign-in, one alert
+            # what each finding saw - while its background sign-ins are still stored (they go below)
+            stopped = self._record_keys(ctx, rc, findings, limit)
+            self._step_timed(ctx, "proof_keys", stopped is not None, limit, len(findings), stopped)
+            in_a_row = self._in_a_row + 1 if self._timed_out else 0  # (TIMEOUT_SCANS: see _gives_up)
+            if in_a_row != self._in_a_row:
+                ctx.state.set(TIMEOUT_SCANS, in_a_row)
+            if stopped is not None and ctx.incomplete:
+                # the findings whose keys were not worked out come with the next scan, which judges their sign-ins
+                # again: an alert's ties are worked out when it is stored - without its keys it would be tied by time
+                left_out = {id(f) for f in stopped.left}
+                findings = [f for f in findings if id(f) not in left_out]
             resolver.save()
             if ctx.rule_enabled("app_signins"):
-                findings.extend(self._app_signins(ctx, history, now, apps_seen))
+                if ctx.incomplete:  # (its bookmark is held back: what it counted now, the next scan would count again)
+                    ctx.log.info("App sign-ins: read by the next scan - this one could not judge everything")
+                else:
+                    findings.extend(self._app_signins(ctx, history, now, apps_seen))
             ctx.state.set(DATA_AS_OF, now.isoformat())  # the sign-in history is complete up to here
             # (cleared after the rules: a background record read late is judged before it goes; what still waits
-            # to be judged is never cleared)
+            # to be judged is never cleared - nor are the background sign-ins it is to be judged with: those of the
+            # hours before the oldest sign-in that waits for a later scan. This scan's own go with the next scan's
+            # purge, once they are delivered - unless this scan could not judge everything, or judged only a portion)
+            waits_from = history.oldest_waiting() if ctx.incomplete or left else None
+            background = min(now, waits_from) if waits_from else now
             history.purge(now - timedelta(days=float(s.get("retention_days", 30))),
-                          now - timedelta(hours=float(s.get("non_interactive_retention_hours", 3))))
+                          background - timedelta(hours=float(s.get("non_interactive_retention_hours", 3))))
             self._compact(ctx, history, now)
             status = f"{fetched:,} sign-ins fetched, {len(new):,} new, {len(findings)} finding(s)"
+            if left:
+                # (a scan that could not judge everything does not ask for the next one at once: it judges the same
+                # sign-ins again at the usual time - it must not spin)
+                ctx.again = bool(keys) and not ctx.incomplete
+                ctx.log.info("%s sign-ins judged, %s still wait: %s", f"{len(keys):,}", f"{left:,}",
+                             "the next scan follows at once" if ctx.again else "the scans after this one judge them")
+                status = f"{fetched:,} fetched, {len(keys):,} judged, {left:,} still wait, {len(findings)} finding(s)"
             ctx.log.info(status + f" (history {history.count():,})")
             ctx.set_status(status)
             return findings
         finally:
             history.close()
+
+    def _judge(self, ctx: PluginContext, rc: RuleContext, history: SignInHistory, limit: float,
+               report_off: bool, by_rule: dict[str, list[Finding]] | None = None) -> list[Finding]:
+        """Run the checks over what this scan judges, each within ``limit`` seconds (0: no limit), and keep count of
+        those that crash and those that run out of time - apart: they are told apart.
+
+        A check that crashes keeps the scan incomplete (judged again by the next scan) until it failed RULE_GIVE_UP
+        times in a row; from then on the scans are complete without it. One that runs out of time is stopped where it
+        next asks the history and what it found is dropped (it is not all it would have found): the first time, the
+        scan is incomplete - the next one judges the same sign-ins again -, from the second time in a row on
+        (TIMEOUT_GIVE_UP) the scan is complete without it - those sign-ins are not judged by it, the next ones are. So
+        it is too from the second scan in a row with any time-out (_gives_up). The user is told which check and why,
+        either way."""
+        kept = ctx.state.get(TIMEOUT_SCANS)
+        self._in_a_row, self._timed_out = (kept if isinstance(kept, int) and kept > 0 else 0), False
+        before = {key: ctx.state.get(key) for key in (RULE_FAILURES, RULE_TIMEOUTS)}
+        failures, slow = ({k: int(v) for k, v in kept.items() if ctx.rule_enabled(k)} if isinstance(kept, dict) else {}
+                          for kept in before.values())
+        findings: list[Finding] = []
+        took: list[tuple[float, str]] = []
+        for rule in RULES:
+            rid, name = rule.meta.id, rule.meta.name
+            if not ctx.rule_enabled(rid) or (rid == "mfa_report" and report_off) or rid == "hostile_reuse":
+                continue
+            out = _run_rule(rule, rc, history, limit)
+            took.append((out.seconds, rid))
+            if out.timed_out:
+                slow[rid] = slow.get(rid, 0) + 1
+                at = _rule_place(out.stopped) if out.stopped is not None else ""
+                why = (f"did not finish within {limit:g} s on {len(rc.new):,} sign-ins"
+                       + (f"; it was at {at}" if at else ""))
+                given_up = self._gives_up(slow[rid])
+                ctx.log.warning("Rule %s %s (%d scan(s) in a row): what it found is dropped - %s", rid, why, slow[rid],
+                                "these sign-ins are judged without it, the next ones with it again" if given_up
+                                else "the next scan judges these sign-ins again")
+                (ctx.failing if given_up else ctx.incomplete).append(f"the check '{name}' ({why})"[:200])
+                rc.forget_reads()  # (what it was reading may be half there)
+                continue
+            slow.pop(rid, None)  # (it ended within its time: no longer "in a row")
+            if out.error is not None:
+                exc = out.error
+                ctx.log.error("Rule %s failed", rid, exc_info=exc)
+                failures[rid] = failures.get(rid, 0) + 1
+                if failures[rid] >= RULE_GIVE_UP:  # it failed in the scans before too: the rest goes on
+                    ctx.failing.append(f"the check '{name}' ({type(exc).__name__}: {exc})"[:200])
+                else:
+                    ctx.incomplete.append(f"the rule '{name}' ({rid}) failed: {type(exc).__name__}: {exc}"[:200])
+                rc.forget_reads()
+                continue
+            failures.pop(rid, None)
+            if limit and out.seconds > limit:  # (it asked the history nothing after its time was up: it judged all)
+                ctx.log.warning("The check '%s' took %.0f s, more than its %g s: it finished all the same - what it "
+                                "found is kept", name, out.seconds, limit)
+            findings.extend(out.found)
+            if by_rule is not None:  # (what each check found: _judge_again replaces it)
+                by_rule[rid] = out.found
+        for key, counted in ((RULE_FAILURES, failures), (RULE_TIMEOUTS, slow)):
+            if counted != (before[key] if isinstance(before[key], dict) else {}):
+                ctx.state.set(key, counted)
+        # how long the checks took - a scan that gets slow is seen in the log before it is a problem
+        total = sum(seconds for seconds, _rid in took)
+        slowest = ", ".join(f"{rid} {seconds:.1f} s" for seconds, rid in sorted(took, reverse=True)[:3])
+        ctx.log.log(logging.INFO if total >= 1 else logging.DEBUG, "The checks took %.1f s for %s sign-ins; the "
+                    "slowest: %s", total, f"{len(rc.new):,}", slowest)
+        return findings
+
+    @staticmethod
+    def _judge_again(ctx: PluginContext, rc: RuleContext, history: SignInHistory, limit: float,
+                     by_rule: dict[str, list[Finding]]) -> None:
+        """The checks that got through (``by_rule``: what each found) once more over the same sign-ins, with the
+        attacker addresses the scan proved since (indicators.counted). One that does not get through again keeps what
+        it found before - without them; nothing is counted (the sign-ins were judged)."""
+        for rule in RULES:
+            rid = rule.meta.id
+            if rid not in by_rule:
+                continue
+            out = _run_rule(rule, rc, history, limit)
+            if out.timed_out or out.error is not None:
+                ctx.log.warning("The check '%s' did not get through again (%s): its alerts go out as it found them "
+                                "first, without the attacker addresses this scan proved", rule.meta.name,
+                                f"not within {limit:g} s" if out.timed_out else f"{type(out.error).__name__}: {out.error}")
+                rc.forget_reads()
+                continue
+            by_rule[rid] = out.found
+
+    def _gives_up(self, in_a_row: int) -> bool:
+        """A check or step ran out of time, the ``in_a_row``-th scan in a row: is it given up - the scan complete
+        without what it did not get to? From the TIMEOUT_GIVE_UP-th time in a row on - and in any scan that follows
+        TIMEOUT_GIVE_UP - 1 scans in a row with a time-out (TIMEOUT_SCANS), whichever ran out of time in them: checks
+        out of time in turn would otherwise keep every scan incomplete, and nothing would ever be ticked off."""
+        self._timed_out = True
+        return in_a_row >= TIMEOUT_GIVE_UP or self._in_a_row + 1 >= TIMEOUT_GIVE_UP
+
+    def _step_timed(self, ctx: PluginContext, step: str, out_of_time: bool, limit: float, count: int,
+                    stopped: TimeLimit | None = None) -> bool:
+        """How a step after the checks went (STEPS): one that ran out of its time is counted and said as a check that
+        does (see _judge) - the first time, the scan is incomplete and the next one judges the same sign-ins again;
+        from the second time in a row on (_gives_up), the scan is complete without what it did not get to. Returns
+        ``out_of_time``."""
+        kept = ctx.state.get(STEP_TIMEOUTS)
+        slow = {k: int(v) for k, v in kept.items() if k in STEPS} if isinstance(kept, dict) else {}
+        before = dict(slow)
+        if not out_of_time:
+            slow.pop(step, None)
+        else:
+            slow[step] = slow.get(step, 0) + 1
+            at = _rule_place(stopped) if stopped is not None else ""
+            why = (f"did not finish within {limit:g} s on {count:,} finding{'' if count == 1 else 's'}"
+                   + (f"; it was at {at}" if at else ""))
+            given_up = self._gives_up(slow[step])
+            ctx.log.warning("%s %s (%d scan(s) in a row): %s", STEPS[step], why, slow[step],
+                            "the findings go out without what it did not get to" if given_up
+                            else "the next scan judges these sign-ins again")
+            (ctx.failing if given_up else ctx.incomplete).append(f"the check '{STEPS[step]}' ({why})"[:200])
+        if slow != before:
+            ctx.state.set(STEP_TIMEOUTS, slow)
+        return out_of_time
 
     def _extend_baseline(self, ctx: PluginContext, history: SignInHistory, now: datetime) -> None:
         """If baseline_days was raised, fetch the missing older interactive sign-ins once (never treated as new)."""
@@ -321,8 +595,51 @@ class SignInThreatsPlugin(Plugin):
         types = [t for t in s.get("event_types", []) if t in EVENT_TYPES]
         return types or ["interactiveUser"]
 
+    def _download(self, ctx: PluginContext, history: SignInHistory, now: datetime) -> tuple[int, list[SignIn]]:
+        """Read the sign-ins: what is new of each kind, then a portion of what scans before this one owe - all of it
+        within the scan's time for reading (download_seconds_per_scan), the new ones in time slices at once
+        (download_streams). Says how long the reading took when that was long or cut short, and fills ``ctx.behind``
+        when RADAR does not keep up. Returns (how many were fetched, the new ones)."""
+        s = ctx.settings
+        limit = _number(s, "download_seconds_per_scan", 240)
+        reading = Downloader(ctx.graph, streams=self._streams(s), seconds=limit, clock=self.clock,
+                             stop=ctx.stop_event, log=ctx.log)
+        fetched, new = 0, []
+        dropped = [line for t in self._owed_kinds(ctx) for line in self._age_out(ctx, t, now)]
+        owed = {t for t in self._event_types(s) if ctx.state.get(f"backlog:{t}")}  # from scans before this one
+        for event_type in self._event_types(s):
+            n, fresh = self._ingest(ctx, history, event_type, now, reading)
+            fetched += n
+            new.extend(fresh)
+        for event_type in sorted(owed):
+            n, fresh = self._work_backlog(ctx, history, event_type, now, reading)
+            fetched += n
+            new.extend(fresh)
+        # how long it took - a tenant that grows past what a scan reads is seen in the log before it is a problem
+        took = reading.took()
+        streams = "one stream" if reading.most == 1 else f"{reading.most} streams at once"
+        if reading.one_at_a_time and reading.most > 1:
+            streams += ", then one at a time ('too many requests')"
+        ctx.log.log(logging.INFO if took >= 30 or reading.timed_out else logging.DEBUG,
+                    "Reading sign-ins took %.0f s: %s sign-ins, with %s%s", took, f"{fetched:,}", streams,
+                    f" - its time for reading ({limit:g} s) was used up: the rest is read by the scans after this one"
+                    if reading.timed_out else "")
+        ctx.behind[:] = self._behind(ctx, now, dropped)
+        return fetched, new
+
+    @staticmethod
+    def _streams(s: dict) -> int:
+        """download_streams: 1 to MAX_STREAMS (what is not a number counts as the default, 3)."""
+        try:
+            return max(1, min(MAX_STREAMS, int(float(s.get("download_streams", 3)))))
+        except (TypeError, ValueError):
+            return 3
+
     def _ingest(self, ctx: PluginContext, history: SignInHistory, event_type: str,
-                now: datetime) -> tuple[int, list[SignIn]]:
+                now: datetime, reading: Downloader | None = None) -> tuple[int, list[SignIn]]:
+        """Read the new sign-ins of one kind: since the bookmark (less what is read again), or - the very first time -
+        the baseline. ``reading``: the scan's reading (see _download); without it, in one stream without a time
+        limit."""
         s = ctx.settings
         api = "beta" if str(s.get("api_version", "beta")).lower() == "beta" else "v1.0"
         key = f"checkpoint:{event_type}"
@@ -352,66 +669,194 @@ class SignInThreatsPlugin(Plugin):
         ctx.set_status(f"Fetching {event_type} sign-ins since {timefmt.stamp(since)}...")
 
         newest = parse_time(checkpoint) if checkpoint else None
-        fetched, fresh, oldest, cut = 0, [], None, False
-        for page in ctx.graph.get_pages(f"/{api}/auditLogs/signIns", params,
-                                        max_pages=int(s.get("max_pages_per_run", 400))):
-            ctx.check_cancelled()
-            rows = [SignIn.from_graph(r, event_type) for r in page]
-            fetched += len(rows)
-            inserted = history.add(rows, unjudged=True, since=new_cutoff)  # (older: the baseline, nothing to judge)
-            fresh.extend(x for x in inserted if new_cutoff is None or x.created >= new_cutoff)
-            for r in rows:
-                if newest is None or r.created > newest:
-                    newest = r.created
-                if oldest is None or r.created < oldest:
-                    oldest = r.created
-            cut = cut or page_cut(page)
-            if fetched and fetched % 5000 < len(rows):
-                ctx.set_status(f"Fetching {event_type} sign-ins... {fetched:,}")
-        if cut and oldest is not None:
-            # Graph lists the newest first: what the page limit left unread lies between ``since`` and the oldest one
-            # read. It is owed, like the hours RADAR was not running, and read by the scans after this one. (Of a first
-            # run only what is to be judged: the baseline before it is completed by _extend_baseline - up to there.)
-            start = since if new_cutoff is None else max(since, new_cutoff)
-            if start < oldest:
-                self._note_backlog(ctx, event_type, start, oldest + timedelta(seconds=1), now,
-                                   why="more than one scan reads at once")
-                if new_cutoff is not None and interactive:
-                    ctx.state.set("baseline_from:interactiveUser", start.isoformat())
+        if reading is not None and new_cutoff is None:
+            # after a scan before it (also the catch-up after RADAR was off): in time slices at once, within the time
+            fetched, fresh, newest = self._read_slices(ctx, history, event_type, api, since, now, newest, reading)
+        else:
+            # the very first scan: its baseline - in one stream and without a time limit, as it always was
+            fetched, fresh, oldest, cut = 0, [], None, False
+            for page in ctx.graph.get_pages(f"/{api}/auditLogs/signIns", params,
+                                            max_pages=int(s.get("max_pages_per_run", 400))):
+                ctx.check_cancelled()
+                rows = [SignIn.from_graph(r, event_type) for r in page]
+                fetched += len(rows)
+                inserted = history.add(rows, unjudged=True, since=new_cutoff)  # (older: the baseline, nothing to judge)
+                fresh.extend(x for x in inserted if new_cutoff is None or x.created >= new_cutoff)
+                for r in rows:
+                    if newest is None or r.created > newest:
+                        newest = r.created
+                    if oldest is None or r.created < oldest:
+                        oldest = r.created
+                cut = cut or page_cut(page)
+                if fetched and fetched % 5000 < len(rows):
+                    ctx.set_status(f"Fetching {event_type} sign-ins... {fetched:,}")
+            if cut and oldest is not None:
+                # Graph lists the newest first: what the page limit left unread lies between ``since`` and the oldest
+                # one read. It is owed, like the hours RADAR was not running, and read by the scans after this one. (Of
+                # a first run only what is to be judged: the baseline before it is completed by _extend_baseline - up to
+                # there.)
+                start = since if new_cutoff is None else max(since, new_cutoff)
+                if start < oldest:
+                    self._note_backlog(ctx, event_type, start, oldest + timedelta(seconds=1), now,
+                                       why="more than one scan reads at once")
+                    if new_cutoff is not None and interactive:
+                        ctx.state.set("baseline_from:interactiveUser", start.isoformat())
         ctx.state.set(key, (newest or now).isoformat())
         ctx.log.info("%s: fetched %d since %s, %d new", event_type, fetched, graph_time(since), len(fresh))
         return fetched, fresh
+
+    def _read_slices(self, ctx: PluginContext, history: SignInHistory, event_type: str, api: str, since: datetime,
+                     now: datetime, newest: datetime | None,
+                     reading: Downloader) -> tuple[int, list[SignIn], datetime | None]:
+        """Read the sign-ins of one kind from ``since`` on: the range in equal time slices (_slices), each a chain of
+        requests of its own, fetched at once by the reading's streams - and stored here, on the scan's own thread, as
+        the pages arrive. (One slice asks exactly what one request always asked.)
+
+        A slice that stopped with more to read - its page limit, the scan's time for reading - leaves the rest owed:
+        Graph lists the newest first, so that is what lies between the slice's start and the oldest sign-in read in it
+        (the second it lies in is asked for again), or the whole slice when none was. The bookmark is the newest sign-in
+        read - or now, when the newest slice read none: what lies before now is owed then, all of it.
+        Returns (how many were fetched, the new ones, the bookmark)."""
+        bounds = _slices(since, now, reading.streams_now())
+        # (the page limit shared out between the slices: one reads what one always read)
+        per_slice = max(1, math.ceil(int(ctx.settings.get("max_pages_per_run", 400)) / len(bounds)))
+        kind = f" and signInEventTypes/any(t: t eq '{event_type}')" if api == "beta" else ""
+        chains: dict[Chain, tuple[datetime, datetime | None]] = {}
+        for lo, hi in reversed(bounds):  # (the newest first: read one after the other, it is read first)
+            # (a bound is asked for with "le", as everywhere else: what Microsoft documents for this field and is known
+            # to take; a sign-in on that very second is in both answers - it is the later slice's, below)
+            flt = f"createdDateTime ge {graph_time(lo)}" + (f" and createdDateTime le {graph_time(hi)}" if hi else "")
+            chains[Chain(f"/{api}/auditLogs/signIns", {"$filter": flt + kind, "$top": "1000"}, per_slice)] = (lo, hi)
+        if len(chains) > 1:
+            ctx.log.debug("%s: read in %d time slices at once", event_type, len(chains))
+        fetched, fresh, oldest = 0, [], {}
+        with contextlib.closing(reading.pages(list(chains))) as pages:
+            for chain, page in pages:
+                ctx.check_cancelled()
+                lo, hi = chains[chain]
+                rows = [r for r in (SignIn.from_graph(x, event_type) for x in page)
+                        if (lo == since or r.created >= lo) and (hi is None or r.created < hi)]
+                fetched += len(rows)
+                fresh.extend(history.add(rows, unjudged=True))
+                for r in rows:
+                    if newest is None or r.created > newest:
+                        newest = r.created
+                    if chain not in oldest or r.created < oldest[chain]:
+                        oldest[chain] = r.created
+                if fetched and fetched % 5000 < len(rows):
+                    ctx.set_status(f"Fetching {event_type} sign-ins... {fetched:,}")
+        gaps = []
+        for chain, (lo, hi) in chains.items():
+            if chain.ended:
+                continue
+            if chain in oldest:
+                end = oldest[chain] + timedelta(seconds=1)
+            else:
+                end = hi or now
+                if hi is None:  # (the newest slice read nothing: up to now is owed, the next scan reads on from there)
+                    newest = max(newest, now) if newest else now
+            if lo < end:
+                gaps.append([lo, end, chain.stopped])
+        for start, end, why in _joined(gaps):
+            self._note_backlog(ctx, event_type, start, end, now, why=NOT_READ.get(why, NOT_READ["time"]))
+        return fetched, fresh, newest
 
     # ------------------------------------------------- sign-ins read afterwards (RADAR was off, or too many at once)
     def _note_backlog(self, ctx: PluginContext, event_type: str, start: datetime, end: datetime, now: datetime,
                       why: str = "while RADAR was not running") -> None:
         """Sign-ins a scan did not read - RADAR was not running for longer than it reads at once, or there were more
-        than a scan reads (``why``): remember them as owed. The scans after this one read them (``_owed_pages``), so
-        a scan stays quick and nothing is left out."""
-        days = float(ctx.settings.get("non_interactive_backlog_days", 7))
-        start = max(start, now - timedelta(days=days))
-        if days <= 0 or start >= end:
+        than a scan reads (``why``): remember them as owed - [start, end, when that was noted] (now: kept while the
+        period is read in portions, for _behind). The scans after this one read them (``_owed_pages``), so a scan stays
+        quick and nothing is left out - back to _read_back_to."""
+        start = max(start, self._read_back_to(ctx.settings, event_type, now))
+        if start >= end:
             ctx.log.warning("Skipping %s sign-ins older than %s (catch-up limit)", event_type, end)
             return
         key = f"backlog:{event_type}"
-        ctx.state.set(key, list(ctx.state.get(key) or []) + [[start.isoformat(), end.isoformat()]])
+        # joined with what is owed already where they overlap or touch (a scan whose reading is cut again notes the
+        # stretch before its bookmark again): owed once, since it was first noted
+        periods = [[start, end, now]]
+        for p in ctx.state.get(key) or []:
+            try:
+                periods.append([parse_time(p[0]), parse_time(p[1]), parse_time(p[2]) if len(p) > 2 else now])
+            except (TypeError, ValueError, IndexError, AttributeError):
+                continue
+        joined: list[list[datetime]] = []
+        for lo, hi, noted in sorted(periods, key=lambda p: p[0]):
+            if joined and lo <= joined[-1][1]:
+                joined[-1][1], joined[-1][2] = max(joined[-1][1], hi), min(joined[-1][2], noted)
+            else:
+                joined.append([lo, hi, noted])
+        ctx.state.set(key, [[lo.isoformat(), hi.isoformat(), noted.isoformat()] for lo, hi, noted in joined])
         ctx.log.info("%s sign-ins from %s to %s (%s) are read in the scans after this one",
                      event_type, graph_time(start), graph_time(end), why)
 
-    def _owed_pages(self, ctx: PluginContext, event_type: str, now: datetime,
-                    api: str | None = None) -> Iterator[list[dict[str, Any]]]:
+    def _owed_kinds(self, ctx: PluginContext) -> list[str]:
+        """The kinds of sign-ins a scan reads, and so may owe: those of event_types, and the applications' own
+        sign-ins while their check is on."""
+        return list(dict.fromkeys(self._event_types(ctx.settings)
+                                  + (["servicePrincipal"] if ctx.rule_enabled("app_signins") else [])))
+
+    def _age_out(self, ctx: PluginContext, event_type: str, now: datetime) -> list[str]:
+        """What is owed of this kind and lies beyond _read_back_to by now - the scans did not get to it in time - is
+        given up: said in the log, and returned as what the user is told once (ctx.behind, see _behind) - which, from
+        when to when, that it was not read and will not be. Of a period only partly beyond, that part."""
+        key = f"backlog:{event_type}"
+        owed = ctx.state.get(key)
+        if not isinstance(owed, list) or not owed:
+            return []
+        oldest_wanted = self._read_back_to(ctx.settings, event_type, now)
+        kept, told = [], []
+        for p in owed:
+            try:
+                start, end = parse_time(p[0]), parse_time(p[1])
+            except (TypeError, ValueError, IndexError, AttributeError):
+                kept.append(p)
+                continue
+            if start >= oldest_wanted:
+                kept.append(p)
+                continue
+            lost = min(end, oldest_wanted)
+            ctx.log.warning("%s sign-ins from %s to %s were not read and will not be: they lie further back than "
+                            "RADAR reads back (%s)", event_type, graph_time(start), graph_time(lost),
+                            "retention_days" if event_type == "interactiveUser"
+                            else "non_interactive_backlog_days, never less than non_interactive_max_catchup_hours")
+            kind = KINDS.get(event_type, f"{event_type} sign-ins")
+            told.append(f"{kind[:1].upper()}{kind[1:]} from {timefmt.stamp(start)} to {timefmt.stamp(lost)} were not "
+                        f"read and will not be: RADAR does not read back that far.")
+            if end > oldest_wanted:
+                kept.append([oldest_wanted.isoformat()] + list(p[1:]))
+        if told:
+            ctx.state.set(key, kept)
+        return told
+
+    @staticmethod
+    def _read_back_to(s: dict, event_type: str, now: datetime) -> datetime:
+        """How far back sign-ins of this kind that a scan did not read are read afterwards: sign-ins by hand as far as
+        the history keeps them (retention_days - Entra keeps 30), whatever the catch-up setting; the others
+        non_interactive_backlog_days, never less than the catch-up hours (with 0, what is older than them is
+        skipped - what a scan's own reading left within them is read)."""
+        if event_type == "interactiveUser":
+            return now - timedelta(days=min(30.0, _number(s, "retention_days", 30)))
+        return now - max(timedelta(days=_number(s, "non_interactive_backlog_days", 7)),
+                         timedelta(hours=_number(s, "non_interactive_max_catchup_hours", 6)))
+
+    def _owed_pages(self, ctx: PluginContext, event_type: str, now: datetime, api: str | None = None,
+                    reading: Downloader | None = None) -> Iterator[list[dict[str, Any]]]:
         """The pages of a portion of the sign-ins owed from earlier scans (see _note_backlog): the newest gap first,
-        within it from its end backwards, ``backlog_pages_per_run`` pages per scan. What is still owed is noted once
-        the portion is read. ``api``: the Graph version to ask (default: the one the settings name)."""
+        within it from its end backwards, ``backlog_pages_per_run`` pages per scan - and, with ``reading`` (the scan's
+        reading), while its time lasts. What is still owed is noted once the portion is read. ``api``: the Graph version
+        to ask (default: the one the settings name)."""
         s = ctx.settings
         key = f"backlog:{event_type}"
         owed = ctx.state.get(key)
         if not owed:
             return
         api = api or ("beta" if str(s.get("api_version", "beta")).lower() == "beta" else "v1.0")
-        pending = [list(p) for p in owed if isinstance(p, (list, tuple)) and len(p) == 2]
+        # [start, end, when it was noted] - or [start, end]: as RADAR noted them before it kept when (see _behind)
+        pending = [list(p) for p in owed if isinstance(p, (list, tuple)) and len(p) >= 2]
         budget = max(1, int(s.get("backlog_pages_per_run", 30)))
-        oldest_wanted = now - timedelta(days=float(s.get("non_interactive_backlog_days", 7)))
+        oldest_wanted = self._read_back_to(s, event_type, now)
         while pending and budget > 0:
             start, end = max(parse_time(pending[-1][0]), oldest_wanted), parse_time(pending[-1][1])
             if start >= end:
@@ -423,34 +868,61 @@ class SignInThreatsPlugin(Plugin):
             if api == "beta":  # (v1.0 lists the interactive sign-ins only, newest first as well)
                 params.update({"$filter": flt + f" and signInEventTypes/any(t: t eq '{event_type}')",
                                "$orderby": "createdDateTime desc"})
-            pages, oldest = 0, None
-            for page in ctx.graph.get_pages(f"/{api}/auditLogs/signIns", params):
-                ctx.check_cancelled()
-                pages += 1
-                for r in page:
-                    created = parse_time(r["createdDateTime"])
-                    if oldest is None or created < oldest:
-                        oldest = created
-                yield page
-                if pages >= budget:
-                    break  # this scan's portion; the rest is read by the next one
+            pages, oldest, out_of_time = 0, None, False
+            listing = iter(ctx.graph.get_pages(f"/{api}/auditLogs/signIns", params))
+            try:
+                while True:
+                    if reading is not None and not reading.time_left():  # (a request on its way was awaited)
+                        out_of_time = reading.timed_out = True
+                        break
+                    try:
+                        page = next(listing)
+                    except StopIteration:
+                        break
+                    ctx.check_cancelled()
+                    pages += 1
+                    for r in page:
+                        created = parse_time(r["createdDateTime"])
+                        if oldest is None or created < oldest:
+                            oldest = created
+                    yield page
+                    if pages >= budget:
+                        break  # this scan's portion; the rest is read by the next one
+                    if page_more(page) is False:
+                        break  # (all of it read: no time is needed for a page that is not there)
+            finally:
+                close = getattr(listing, "close", None)
+                if close is not None:
+                    close()
+            if out_of_time:
+                # the scan's time for reading is used up: what lies before the oldest one read stays owed (all of the
+                # period when none of it was read), for the scans after this one
+                if oldest is not None and start < oldest + timedelta(seconds=1) < end:
+                    pending[-1] = [start.isoformat(), (oldest + timedelta(seconds=1)).isoformat()] + pending[-1][2:]
+                break
             # the portion was used up: there may be more before the oldest one read (the second it lies in is
             # asked for again; what is already stored is not counted twice)
             more = pages >= budget and oldest is not None
             budget -= max(1, pages)
             new_end = (oldest + timedelta(seconds=1)) if more else start
             if more and start < new_end < end:
-                pending[-1] = [start.isoformat(), new_end.isoformat()]
+                pending[-1] = [start.isoformat(), new_end.isoformat()] + pending[-1][2:]
                 break
             pending.pop()
         ctx.state.set(key, pending)
 
     def _work_backlog(self, ctx: PluginContext, history: SignInHistory, event_type: str,
-                      now: datetime) -> tuple[int, list[SignIn]]:
-        """Read a portion of the sign-ins owed from earlier scans (see _owed_pages). What is read is kept and judged
-        like any other new sign-in."""
+                      now: datetime, reading: Downloader | None = None) -> tuple[int, list[SignIn]]:
+        """Read a portion of the sign-ins owed from earlier scans (see _owed_pages) - while the scan's time for reading
+        lasts (``reading``): at least one page, unless reading the new ones took all of it. What is read is kept and
+        judged like any other new sign-in."""
+        if reading is not None and not reading.time_left():
+            reading.timed_out = True
+            ctx.log.info("%s: no time left in this scan for the sign-ins still owed (%d period(s)): the scans after "
+                         "this one read them", event_type, len(ctx.state.get(f"backlog:{event_type}") or []))
+            return 0, []
         fetched, fresh = 0, []
-        for page in self._owed_pages(ctx, event_type, now):
+        for page in self._owed_pages(ctx, event_type, now, reading=reading):
             rows = [SignIn.from_graph(r, event_type) for r in page]
             fetched += len(rows)
             fresh.extend(history.add(rows, unjudged=True))
@@ -458,6 +930,64 @@ class SignInThreatsPlugin(Plugin):
         ctx.log.info("%s: %d sign-in(s) read afterwards, %d new%s", event_type, fetched, len(fresh),
                      f"; still owed: {len(pending)} period(s)" if pending else "; nothing owed any more")
         return fetched, fresh
+
+    def _behind(self, ctx: PluginContext, now: datetime, dropped: Sequence[str] = ()) -> list[str]:
+        """What the user is told when RADAR does not keep up: sign-ins owed (see _note_backlog) for longer than
+        ``behind_warn_hours`` since the oldest of them was noted ([]: it keeps up, or that is switched off) - which,
+        from when to when, since when, what it means and what to do. A period RADAR noted before it kept when (two
+        items) counts from now on: it is given the time now. ``dropped``: what this scan gave up (_age_out) - said
+        whatever the hours, and with what is still owed: owed sign-ins are lost from then on, the reminder does not
+        wait for the hours (with a catch-up as long as they, it would come only once all is lost). The kinds:
+        _owed_kinds."""
+        s = ctx.settings
+        since, unread = None, []
+        for event_type in self._owed_kinds(ctx):
+            oldest_wanted = self._read_back_to(s, event_type, now)
+            key = f"backlog:{event_type}"
+            owed = ctx.state.get(key)
+            if not isinstance(owed, list) or not owed:
+                continue
+            if any(isinstance(p, (list, tuple)) and len(p) == 2 for p in owed):
+                owed = [list(p) + [now.isoformat()] if isinstance(p, (list, tuple)) and len(p) == 2 else p
+                        for p in owed]
+                ctx.state.set(key, owed)
+            parts = []
+            for p in owed:
+                try:
+                    start, end, noted = max(parse_time(p[0]), oldest_wanted), parse_time(p[1]), parse_time(p[2])
+                except (TypeError, ValueError, IndexError, AttributeError):
+                    continue
+                if start < end:
+                    parts.append((start, end, noted))
+            if parts:
+                unread.append((event_type, min(p[0] for p in parts), max(p[1] for p in parts), len(parts)))
+                first = min(p[2] for p in parts)
+                since = first if since is None else min(since, first)
+        hours = _number(s, "behind_warn_hours", 6)
+        if not hours or since is None or (now - since < timedelta(hours=hours) and not dropped):
+            return list(dropped)
+        lines = [f"RADAR has not kept up with reading the sign-ins since {timefmt.stamp(since)}.", *dropped]
+        for event_type, start, end, count in unread:
+            kind = KINDS.get(event_type, f"{event_type} sign-ins")
+            span = f"from {timefmt.stamp(start)} to {timefmt.stamp(end)}"
+            lines.append(f"{kind[:1].upper()}{kind[1:]} {span} are not read yet." if count == 1
+                         else f"Of the {kind} {span}, {count} stretches are not read yet.")
+        pages = max(1, int(s.get("backlog_pages_per_run", 30)))
+        limit = _number(s, "download_seconds_per_scan", 240)
+        # (the applications' own sign-ins are read by their check, without the scan's time for reading - unless
+        # event_types names them: then they are read with the others)
+        timed = [t for t, *_rest in unread if t != "servicePrincipal" or t in self._event_types(s)]
+        lines.append("What is found in them is reported late. Each scan reads up to "
+                     f"{pages} page{'s' if pages != 1 else ''} of 1,000 of them, the newest first"
+                     + (f", while its time for reading lasts ({limit:g} s"
+                        + ("; the sign-ins of applications are read without that limit" if len(timed) < len(unread)
+                           else "") + ")" if limit and timed else "")
+                     + ": RADAR catches up by itself once fewer sign-ins arrive than it reads.")
+        lines.append("If this stays: leave the PC on (RADAR reads only while it runs), or let each scan read more - "
+                     + ("raise download_seconds_per_scan or backlog_pages_per_run" if timed else
+                        "raise backlog_pages_per_run")
+                     + " in the settings file (RADAR > Settings > Advanced).")
+        return lines
 
     def _compact(self, ctx: PluginContext, history: Any, now: datetime) -> None:
         """Once a week: let the history give back the room of what it purged (background sign-ins are stored by the
@@ -847,16 +1377,55 @@ class SignInThreatsPlugin(Plugin):
             rc.registrations = {i: m for i, m in kept.items() if m is not None}
             rc.settled_registrations = frozenset(kept)
             findings: list[Finding] = []
+            # each check within its time, as in a scan: one that runs out of it is left out - its alerts stay as the
+            # scans left them (nothing is counted: a re-run judges nothing new)
+            limit = _number(s, "rule_timeout_seconds", 60)
             for rule in RULES:
-                if ctx.rule_enabled(rule.meta.id):
-                    try:
-                        findings.extend(rule.evaluate(rc))
-                    except Exception:
-                        ctx.log.exception("Rule %s failed", rule.meta.id)
+                if not ctx.rule_enabled(rule.meta.id):
+                    continue
+                out = _run_rule(rule, rc, history, limit)
+                if out.timed_out:
+                    at = _rule_place(out.stopped) if out.stopped is not None else ""
+                    ctx.log.warning("Rule %s did not finish within %g s on %s sign-ins%s: left out of this re-run - "
+                                    "its alerts stay as the scans left them", rule.meta.id, limit, f"{len(rc.new):,}",
+                                    f" (it was at {at})" if at else "")
+                    rc.forget_reads()
+                elif out.error is not None:
+                    ctx.log.error("Rule %s failed", rule.meta.id, exc_info=out.error)
+                    rc.forget_reads()
+                else:
+                    findings.extend(out.found)
             resolver.save()
-            return rules.fold_same_signin(findings)
+            findings = rules.fold_same_signin(findings)
+            stopped = self._record_keys(ctx, rc, findings, limit)
+            if stopped is not None:  # (as a check that runs out of time: their alerts stay as the scans left them)
+                ctx.log.warning("%d finding(s) whose keys were not worked out within %g s: left out of this re-run",
+                                len(stopped.left), limit)
+                left_out = {id(f) for f in stopped.left}
+                findings = [f for f in findings if id(f) not in left_out]
+            return findings
         finally:
             history.close()
+
+    @staticmethod
+    def _record_keys(ctx: PluginContext, rc: RuleContext, findings: list[Finding],
+                     limit: float = 0) -> TimeLimit | None:
+        """What the findings saw that can tie them to others (proofkeys.py) - within ``limit`` seconds (0: no limit).
+        Returns the TimeLimit that stopped it (None: it got through); its ``left`` names the findings whose keys were
+        not worked out - each marked with proofkeys.NOT_WORKED_OUT."""
+        try:
+            with rc.history.time_limit(limit):
+                proofkeys.attach(rc, findings)
+        except TimeLimit as exc:
+            exc.left = list(getattr(exc, "left", findings))
+            proofkeys.not_worked_out(exc.left)
+            ctx.log.warning("What %d of %d finding(s) saw could not be recorded within %g s", len(exc.left),
+                            len(findings), limit)
+            return exc
+        except Exception:  # noqa: BLE001
+            ctx.log.exception("What the findings saw could not be recorded")
+            proofkeys.not_worked_out(findings)
+        return None
 
     # ---------------------------------------------------- live overview
     def ongoing(self, ctx: PluginContext, hours: float = 72) -> "overview.AttackOverview":
@@ -969,27 +1538,56 @@ class SignInThreatsPlugin(Plugin):
     # ---------------------------------------------------------- accounts
     def _accounts(self, ctx: PluginContext, now: datetime, max_age: timedelta | None = None) -> AccountDirectory:
         """Account directory, refreshed every ``account_sync_hours`` (or when older than ``max_age``); the last good
-        copy is kept on errors (the error is remembered in ``_account_sync_error``)."""
+        copy is kept on errors (the error is remembered in ``_account_sync_error``). What a read could not read is
+        read again by the next scan - only that part (read_missing) - and told as _tell_unread says."""
         path = ctx.data_dir / "accounts.json"
         directory = AccountDirectory.load(path)
         if max_age is None:
             max_age = timedelta(hours=float(ctx.settings.get("account_sync_hours", 12)))
         groups = [str(g) for g in ctx.settings.get("breakglass_groups", []) or []]
-        if directory.synced_at and now - directory.synced_at < max_age and directory.licenses_synced \
-                and sorted(groups) == sorted(directory.breakglass_groups):
-            return directory
-        try:
-            ctx.set_status("Reading accounts, roles and MFA exclusions...")
-            fresh = sync_directory(ctx.graph, now, groups)
+
+        def save(copy: AccountDirectory) -> None:
             try:
-                fresh.save(path)
+                copy.save(path)
             except OSError as exc:  # (the file stayed in use): what was read is used all the same
                 ctx.log.warning("Accounts read, but not saved (%s): this scan uses them, the next one reads them again", exc)
-            return fresh
-        except Exception as exc:  # e.g. throttling: keep working with the previous snapshot
-            ctx.log.warning("Account sync failed (%s); using the snapshot from %s", exc, directory.synced_at)
-            self._account_sync_error = str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__
-            return directory
+
+        if directory.synced_at and now - directory.synced_at < max_age and directory.licenses_synced \
+                and sorted(groups) == sorted(directory.breakglass_groups):
+            try:
+                if read_missing(ctx.graph, directory):
+                    save(directory)
+            except Exception as exc:  # (the copy as it is: what it lacks is still missing)
+                ctx.log.warning("Accounts: what the copy lacks could not be read again (%s)", exc)
+        else:
+            try:
+                ctx.set_status("Reading accounts, roles and MFA exclusions...")
+                directory = sync_directory(ctx.graph, now, groups)
+                save(directory)
+            except Exception as exc:  # e.g. throttling: keep working with the previous snapshot
+                ctx.log.warning("Account sync failed (%s); using the snapshot from %s", exc, directory.synced_at)
+                self._account_sync_error = str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__
+        self._tell_unread(ctx, directory)
+        return directory
+
+    def _tell_unread(self, ctx: PluginContext, directory: AccountDirectory) -> None:
+        """What the copy of the accounts lacks (AccountDirectory.unread) is told (``ctx.failing``) from the second scan
+        in a row on that could not read it - at once when it does not heal by itself (a group that does not exist).
+        The first time it is only logged: Microsoft failing once is no news, the next scan reads it again."""
+        kept = ctx.state.get(ACCOUNT_UNREAD)
+        before = {str(k): int(v) for k, v in kept.items()} if isinstance(kept, dict) else {}
+        counted: dict[str, int] = {}
+        for text, for_good in directory.unread.items():
+            what = text.split(" (")[0]
+            counted[what] = before.get(what, 0) + 1
+            if for_good or counted[what] > 1:
+                ctx.failing.append(text)
+            else:
+                ctx.log.warning("Accounts: not read - %s; the next scan reads it again", text)
+        if directory.unread and not getattr(self, "_account_sync_error", ""):  # (said after a Refresh click)
+            self._account_sync_error = linkify.cut_list(list(counted), 160, "; ") + " could not be read"
+        if counted != before:
+            ctx.state.set(ACCOUNT_UNREAD, counted)
 
     def _recheck_disabled(self, ctx: PluginContext, accounts: AccountDirectory, rc: RuleContext) -> list[Finding]:
         """Make sure an account is disabled before a rule says so - and say what could not be said before.

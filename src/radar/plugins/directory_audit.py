@@ -18,9 +18,10 @@ from datetime import datetime, timedelta
 
 from .. import entra
 from ..graph import GraphError, page_cut
-from ..plugin_api import Finding, Plugin, PluginContext, Rule, Severity, StagedState
+from ..plugin_api import Finding, OperationCancelled, Plugin, PluginContext, Rule, Severity, StagedState
 from .signin_threats.models import graph_time, parse_time
 from .. import account_events
+from .signin_threats import netintel
 from .signin_threats.scoring import severity_for
 
 # audit activities that give an account a new password WITHOUT needing the old one (see _password_signal).
@@ -57,7 +58,8 @@ SUPPORT_CASE_DAYS = 30
 EXCLUSION_CACHE_HOURS = 6
 BACKLOG_DAYS = 7  # audit entries a page limit left unread are read afterwards up to this far back
 
-# Microsoft-internal actors whose audit entries are consequences, not decisions (shell wildcards, lower case).
+# Microsoft-internal actors whose audit entries are consequences, not decisions (shell wildcards, lower case) - an
+# entry counts as theirs only when the application behind it is Microsoft's (_system_actor): any name can be copied.
 SYSTEM_INITIATORS = [
     "ms-pim", "azure ad pim", "aad app management", "azure ad application proxy",
     "microsoft azure ad internal - jit provisioning", "azure ad cloud sync", "microsoft approval management",
@@ -550,6 +552,112 @@ def mark_attacker_addresses(findings: list[Finding], acted_from: dict[str, dict[
         f.severity = severity_for(f.score)
 
 
+# ---- what a finding saw (proof keys, see radar.plugins.signin_threats.proofkeys) ----
+# reactions and records, no step of anything (chains.NOT_LINKS): they carry no keys
+RESPONSE_SIGNALS = {"account_disabled", "account_enabled", "support_case", "sessions_revoked", "password_reset",
+                    "device_removed"}
+CREDENTIAL_ACTIVITIES = ("add service principal credentials", "certificates and secrets management")
+_KEY_ID = re.compile(r"KeyIdentifier=([0-9a-fA-F-]{36})")
+
+
+def _acts_on_others(audit: dict) -> bool:
+    """Was the entry done to something other than the account that made it - another account, an application, a
+    group, a policy ...? (Its own account, its own device and the role it took are its own business.)"""
+    user = (audit.get("initiatedBy") or {}).get("user") or {}
+    upn, uid = str(user.get("userPrincipalName") or "").lower(), user.get("id")
+    for t in audit.get("targetResources") or []:
+        kind = str(t.get("type") or ("user" if t.get("userPrincipalName") else "")).replace(" ", "").lower()
+        if kind == "user":
+            if (uid and t.get("id") == uid) or (upn and str(t.get("userPrincipalName") or "").lower() == upn):
+                continue
+            return True
+        if kind not in ("device", "role", ""):
+            return True
+    return False
+
+
+def registered_device(audit: dict) -> str:
+    """The device id a 'Register device' entry names ('' for anything else, or without a reliable id)."""
+    if (audit.get("activityDisplayName") or "").strip().lower() != "register device":
+        return ""
+    details = {str(d.get("key")).replace(" ", "").lower(): str(d.get("value") or "").strip()
+               for d in audit.get("additionalDetails") or [] if isinstance(d, dict)}
+    device_id = details.get("deviceid", "")
+    return device_id.lower() if _GUID.fullmatch(device_id) else ""
+
+
+def added_credentials(audit: dict) -> list[str]:
+    """The key ids of the credentials (secrets, certificates) an entry added to an application or service principal:
+    what its KeyDescription lists afterwards and did not list before. Only ids the entry gives in full (a GUID): no key
+    is made up. 'Certificates and secrets management' lists all of an application's keys - without the list from
+    before, which one was added is not known."""
+    activity = (audit.get("activityDisplayName") or "").strip().lower()
+    if not any(a in activity for a in CREDENTIAL_ACTIVITIES):
+        return []
+    added: list[str] = []
+    for t in audit.get("targetResources") or []:
+        for p in t.get("modifiedProperties") or []:
+            if p.get("displayName") != "KeyDescription":
+                continue
+            if p.get("oldValue") is None and "add service principal credentials" not in activity:
+                continue
+            new = {k.lower() for k in _KEY_ID.findall(str(p.get("newValue") or "")) if _GUID.fullmatch(k)}
+            old = {k.lower() for k in _KEY_ID.findall(str(p.get("oldValue") or ""))}
+            added += sorted(new - old)
+    return list(dict.fromkeys(added))
+
+
+def _proof_keys(ctx: PluginContext, f: Finding, by_id: dict[str, dict], by_row: dict[tuple, list[dict]],
+                acted_from: dict[str, dict[str, datetime]], judge) -> list:
+    """The keys of one finding, from the audit entries behind its evidence rows (by their audit id, else by
+    correlation id, time and activity). ``judge``: proofkeys.Judge over the sign-in checks' history (None: none)."""
+    from ..plugin_api import ProofKey
+
+    entries: dict[str, dict] = {}
+    for row in f.evidence or []:
+        if row.get("Audit ID"):
+            found = [by_id[row["Audit ID"]]] if row["Audit ID"] in by_id else []  # (an earlier scan's: recorded then)
+        else:
+            found = by_row.get((row.get("Correlation ID") or "", row.get("Time") or "", row.get("Activity") or ""), [])
+        for a in found:
+            entries[a.get("id") or str(id(a))] = a
+    times = [parse_time(a["activityDateTime"]) for a in entries.values()] + ([f.occurred_at] if f.occurred_at else [])
+    first = min(times) if times else None
+    out = []
+    for a in entries.values():
+        when = parse_time(a["activityDateTime"])
+        user = (a.get("initiatedBy") or {}).get("user") or {}
+        upn, uid = str(user.get("userPrincipalName") or "").strip().lower(), str(user.get("id") or "")
+        ip = str(user.get("ipAddress") or "").strip()
+        if "@" in upn and _acts_on_others(a):
+            out.append(ProofKey("actor", upn, when, False, "audit"))
+        if ip:
+            own = False
+            if judge is not None:
+                try:
+                    own = judge.gateway(ip, uid, when) or judge.address(ip, uid, when, first or when)
+                except Exception as exc:  # noqa: BLE001 - not known to be the actor's own
+                    ctx.log.info("Whether %s was the actor's own address is not known: %s", ip, exc)
+            out.append(ProofKey("address", ip, when, own, "audit"))
+        device = registered_device(a)
+        if device:
+            # (whether the organisation enrolled it is not in the audit log: the enrolment's own record says - alerts.py)
+            out.append(ProofKey("device", device, when, False, "registered"))
+        out += [ProofKey("credential", k, when, False, "registered") for k in added_credentials(a)]
+    # a known attacker address the finding names (mark_attacker_addresses): when the actor acted from it - never own
+    actors = {m.lower() for field in ("Initiated by", "Invited by")
+              for m in re.findall(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", str(f.fields.get(field) or ""))}
+    for part in str(f.fields.get("Known attacker address") or "").split(";"):
+        ip = part.split(" - ")[0].strip()
+        if not ip:
+            continue
+        seen = [parse_time(a["activityDateTime"]) for a in entries.values()
+                if str(((a.get("initiatedBy") or {}).get("user") or {}).get("ipAddress") or "").strip() == ip]
+        seen = seen or [acted_from[m][ip] for m in actors if ip in acted_from.get(m, {})]
+        out.append(ProofKey("attacker", ip, max(seen) if seen else f.occurred_at, False, "audit"))
+    return out
+
+
 def _group_id(audit: dict) -> str:
     """Group of an 'Add/Remove member to/from group' audit event."""
     for t in audit.get("targetResources") or []:
@@ -912,7 +1020,7 @@ def _grant_holder(e: ConsentEvent, app: str) -> str:
     return f"id:{e.client_id.lower()}" if e.client_id else f"name:{app.lower()}"
 
 
-def consent_findings(events: list[ConsentEvent], automation: list[str], user_consent_allowed: bool,
+def consent_findings(events: list[ConsentEvent], automation: list[str], user_consent_allowed: bool | None,
                      granted: dict[str, str] | None = None, names: dict[str, str] | None = None,
                      batch: list[dict] | None = None) -> list[Finding]:
     """One finding per app and week. The FIRST grant of a dangerous permission alerts; everything else (admin
@@ -964,12 +1072,16 @@ def consent_findings(events: list[ConsentEvent], automation: list[str], user_con
         if delegated and not any(e.all_principals for e in delegated) and not any(e.kind == "application" for e in evs):
             factors.append((-5, "Granted for a single user only"))
         if any(e.admin_consent is False for e in evs):
-            if not user_consent_allowed:
+            if user_consent_allowed is False:
                 factors.append((70, "A NON-ADMIN consented although user consent is disabled in this tenant"))
                 alert = True
-            elif any(CONTENT_PERMISSION.match(s) for e in delegated for s in e.scopes):
-                factors.append((20, "User consent to mail/file access (illicit consent grant pattern)"))
-                alert = True
+            else:
+                if user_consent_allowed is None:  # (the setting could not be read: no guess is stated as a fact)
+                    factors.append((0, "Whether users may consent to apps in this tenant could not be read - judged "
+                                       "by what was granted"))
+                if any(CONTENT_PERMISSION.match(s) for e in delegated for s in e.scopes):
+                    factors.append((20, "User consent to mail/file access (illicit consent grant pattern)"))
+                    alert = True
         usage: list[str] = []
         if app.lower() in {a.lower() for a in actors}:
             factors.append((0, "The app granted these permissions to itself (it can extend its own rights)"))
@@ -988,6 +1100,8 @@ def consent_findings(events: list[ConsentEvent], automation: list[str], user_con
         score = max(0, min(100, sum(p for p, _ in factors)))
         perms = {k: sorted(set().union(*(e.scopes for e in evs if e.kind == k))) for k in ("application", "delegated")}
         audits = [e.audit for e in evs]
+        # the application by its id(s): another one may carry its name (linkify.APP_ID_FIELD)
+        sp_ids = ", ".join(sorted({e.client_id.lower() for e in evs if e.client_id}))
         out.append(Finding(
             key=f"consent|{app}|{week}", rule_id="consent_grant", severity=severity_for(score), score=score,
             factors=factors, signal="" if alert else "app_consent",
@@ -999,7 +1113,7 @@ def consent_findings(events: list[ConsentEvent], automation: list[str], user_con
                                      "admin or the app.")
                 + (f" What it did with it: {' | '.join(usage)}." if usage else "")),
             occurred_at=min(e.when for e in evs),
-            fields={"Initiated by": actor, "App": app,
+            fields={"Initiated by": actor, "App": app, **({linkify.APP_ID_FIELD: sp_ids} if sp_ids else {}),
                     "Application permissions": ", ".join(perms["application"]) or "-",
                     "Delegated permissions": ", ".join(perms["delegated"]) or "-",
                     "For": "all users" if any(e.all_principals for e in delegated) or perms["application"] else "one user",
@@ -1083,7 +1197,7 @@ class DirectoryAuditPlugin(Plugin):
         Rule("sensitive_reads", "BitLocker keys / local admin passwords read"),
         Rule("app_owner_change", "Owners added to apps"),
         Rule("elevate_access", "Azure root access elevation by a Global Administrator"),
-        Rule("device_registration", "Device registrations (only as part of an attack chain)"),
+        Rule("device_registration", "Device registrations (shown when one follows on from a suspicion)"),
         Rule("session_revocations", "Session revocations (context: attack handled)"),
         Rule("cross_tenant_access", "Cross-tenant trust / B2B access settings changed"),
         Rule("named_locations", "Named locations (trusted networks) changed"),
@@ -1123,7 +1237,10 @@ class DirectoryAuditPlugin(Plugin):
         checkpoint = ctx.state.get("checkpoint")
         since = (parse_time(checkpoint) - timedelta(minutes=float(s.get("overlap_minutes", 30))) if checkpoint
                  else now - timedelta(hours=float(s.get("initial_lookback_hours", 24))))
-        skip = list(s.get("ignore_initiators", [])) + list(s.get("system_initiators", SYSTEM_INITIATORS))
+        ignore = list(s.get("ignore_initiators", []))
+        system = list(s.get("system_initiators", SYSTEM_INITIATORS))  # (only Microsoft's own: _system_actor)
+        owners = dict(ctx.state.get("app_owners") or {})  # service principal -> the tenant that owns its application
+        known_owners = len(owners)
         automation = list(s.get("automation_initiators", []))
         active = [rid for rid in WATCHLIST if ctx.rule_enabled(rid)]
 
@@ -1202,7 +1319,7 @@ class DirectoryAuditPlugin(Plugin):
             pim_grant = group_pim_grant(audit)
             if ctx.rule_enabled("privileged_group") and (audit.get("result") or "").lower() == "success" and (
                     pim_grant or (activity in ("add member to group", "add owner to group")
-                                  and not _matches(who, PIM_ACTORS))):
+                                  and not self._system_actor(ctx, audit, PIM_ACTORS, owners))):
                 if role_groups is None:
                     role_groups = self._role_groups(ctx, now)
                 gid = _group_id(audit)
@@ -1213,7 +1330,8 @@ class DirectoryAuditPlugin(Plugin):
                     else:
                         privileged.append((audit, role_groups[gid]))
                     continue
-            if (audit.get("result") or "").lower() != "success" or _matches(who, skip):
+            if (audit.get("result") or "").lower() != "success" or _matches(who, ignore) \
+                    or self._system_actor(ctx, audit, system, owners):
                 continue
             if any(p in activity for p in PIM_LIFECYCLE):
                 continue  # just-in-time activations: routine admin work, the eligibility assignment is what matters
@@ -1293,6 +1411,9 @@ class DirectoryAuditPlugin(Plugin):
         findings += [self._support_case_record(a, by) for a, by in support_cases_opened]
         findings += [self._cross_tenant_finding(ctx, a, factors) for a, factors in cross_tenant]
         findings += context_signals
+        owners = {k: v for k, v in owners.items() if v is not None}  # (a read that failed: asked again next scan)
+        if len(owners) != known_owners:
+            ctx.state.set("app_owners", owners)
         granted = self._consent_memory(ctx) if ctx.rule_enabled("consent_grant") else {}
         if consents:
             events = [e for e in (parse_consent(a) for a in consents) if e]
@@ -1362,8 +1483,53 @@ class DirectoryAuditPlugin(Plugin):
                 mark_attacker_addresses(findings, acted_from, hostile)
         if s.get("app_origin_lookup", True):
             self._add_app_origins(ctx, findings, audits)
+        if findings:
+            try:  # what each finding saw that can tie it to another one - never in the way of the findings
+                self._add_proof_keys(ctx, findings, audits, acted_from, now)
+            except Exception:  # noqa: BLE001
+                ctx.log.exception("What the audit findings saw could not be recorded")
         ctx.set_status(f"{count} audit event(s) checked, {len(findings)} finding(s)")
         return findings
+
+    # ---- what a finding saw (proof keys, see radar.plugins.signin_threats.proofkeys) ----
+    @staticmethod
+    def _add_proof_keys(ctx: PluginContext, findings: list[Finding], audits: list[dict],
+                        acted_from: dict[str, dict[str, datetime]], now) -> None:
+        """Record on each finding what its audit entries saw: the account that did it to somebody else (actor), the
+        address it was done from (whether that was the actor's own then: read from the sign-in checks' history, when
+        it is there), the device it registered, the application credential it added - and the known attacker
+        address it names. Responses (a revocation, a reset ...) are no step of anything: they carry none."""
+        from .signin_threats import proofkeys
+
+        by_id = {a["id"]: a for a in audits if a.get("id")}
+        by_row: dict[tuple[str, str, str], list[dict]] = defaultdict(list)  # rows without an audit id
+        for a in audits:
+            when = timefmt.sortable(parse_time(a["activityDateTime"]), seconds=True)
+            by_row[(a.get("correlationId") or "", when, a.get("activityDisplayName") or "")].append(a)
+        history, judge = None, None
+        path = ctx.data_dir.parent / "signin_threats" / "signins.db"
+        if path.exists():
+            try:
+                from .signin_threats.history import SignInHistory
+                from .signin_threats.rules import RuleContext
+
+                history = SignInHistory(path, read_only=True)
+                # (the sign-in checks' offices are their settings, not this plugin's: an office address counts as its
+                # people's place here by being used by many, or as the actor's own)
+                judge = proofkeys.Judge(RuleContext.build([], history, {}, now))
+            except Exception as exc:  # noqa: BLE001 - what the entries say is recorded all the same
+                ctx.log.info("The sign-in history is not readable for the audit findings' keys: %s", exc)
+        try:
+            for f in findings:
+                if f.signal in RESPONSE_SIGNALS:
+                    continue
+                try:
+                    f.keys = proofkeys.collapse(list(f.keys) + _proof_keys(ctx, f, by_id, by_row, acted_from, judge))
+                except Exception:  # noqa: BLE001 - the alert matters more than what ties it to another one
+                    ctx.log.exception("What finding %s saw could not be recorded", f.key)
+        finally:
+            if history is not None:
+                history.close()
 
     @staticmethod
     def _week_reads(ctx: PluginContext, who: str, week: str, audits: list[dict]) -> int:
@@ -1614,6 +1780,45 @@ class DirectoryAuditPlugin(Plugin):
         users = sorted({str(r.get("userPrincipalName") or "").lower() for r in rows} - {""})
         return ", ".join(users[:8]) + (f" (+{len(users) - 8})" if len(users) > 8 else "") if users else "none in 14 days"
 
+    def _system_actor(self, ctx: PluginContext, audit: dict, names: list[str], owners: dict) -> bool:
+        """One of Microsoft's own services at work (a consequence, not a decision): an application whose name is on
+        ``names`` AND that is Microsoft's - the tenant that owns it, read from the directory. Any application of the
+        tenant can be called "MS-PIM": the name alone counts only for an actor that names no application id at all (as
+        Microsoft logs some of its services). An entry that names a user's sign-in name is that user's (as _initiator
+        says) - never a system actor's: whoever creates an account chooses its name; a user object with only an id
+        comes with Microsoft's services too (MS-PIM). Owner not known (gone, not readable now): not taken for
+        Microsoft's - the entry is judged."""
+        by = audit.get("initiatedBy") or {}
+        user = by.get("user") or {}
+        if user.get("userPrincipalName"):  # (the one who acted, as _initiator names it; an id alone comes with services too)
+            return False
+        app = by.get("app") or {}
+        if not _matches(str(app.get("displayName") or app.get("servicePrincipalName") or ""), names):
+            return False
+        sp, app_id = str(app.get("servicePrincipalId") or ""), str(app.get("appId") or "")
+        sp, app_id = (sp if _GUID.fullmatch(sp) else ""), (app_id if _GUID.fullmatch(app_id) else "")
+        return not (sp or app_id) or self._app_owner(ctx, sp, app_id, owners) in netintel.MICROSOFT_TENANTS
+
+    @staticmethod
+    def _app_owner(ctx: PluginContext, sp: str, app_id: str, owners: dict) -> str:
+        """The tenant that owns an application ('' when not known): its service principal's appOwnerOrganizationId -
+        of an application, not a managed identity. Read once per service principal and kept (it does not change); a
+        read that failed is remembered for this scan only (None - not kept: asked again by the next scan)."""
+        key = sp or f"app:{app_id}"
+        if key not in owners:
+            path = f"/v1.0/servicePrincipals/{sp}" if sp else f"/v1.0/servicePrincipals(appId='{app_id}')"
+            try:
+                found = ctx.graph.get(path, {"$select": "appOwnerOrganizationId,servicePrincipalType"}) or {}
+            except OperationCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - gone, not allowed, throttled: judged, asked again next scan
+                ctx.log.info("Owner of application %s not readable: %s", sp or app_id, exc)
+                owners[key] = None
+                return ""
+            kind = str(found.get("servicePrincipalType") or "Application").lower()
+            owners[key] = str(found.get("appOwnerOrganizationId") or "").lower() if kind == "application" else ""
+        return owners[key] or ""
+
     @staticmethod
     def _assist_sp_id(ctx: PluginContext, now) -> str | None:
         """Object id of Microsoft's Assist API service principal in this tenant (cached for a day)."""
@@ -1697,8 +1902,8 @@ class DirectoryAuditPlugin(Plugin):
         return names
 
     @staticmethod
-    def _user_consent_allowed(ctx: PluginContext, now) -> bool:
-        """Can users consent to apps themselves? (authorization policy, cached; unknown -> no)."""
+    def _user_consent_allowed(ctx: PluginContext, now) -> bool | None:
+        """Can users consent to apps themselves? (authorization policy, cached; None: not known - never read)."""
         cached = ctx.state.get("user_consent")
         if cached and now - parse_time(cached["at"]) < timedelta(hours=EXCLUSION_CACHE_HOURS):
             return bool(cached["allowed"])
@@ -1709,7 +1914,7 @@ class DirectoryAuditPlugin(Plugin):
             allowed = any(str(p).lower().startswith(USER_CONSENT_POLICY_PREFIX) for p in assigned)
         except Exception as exc:
             ctx.log.warning("Could not read the user consent setting: %s", exc)
-            return bool(cached["allowed"]) if cached else False
+            return bool(cached["allowed"]) if cached else None
         ctx.state.set("user_consent", {"at": now.isoformat(), "allowed": allowed})
         return allowed
 
@@ -1850,7 +2055,7 @@ class DirectoryAuditPlugin(Plugin):
             title=f"Device registered by {who}: {device}",
             summary=(f"{who} registered {device} in Entra ID" + (f" from {address}" if address else "")
                      + ". A registered device gets long-lived sign-in tokens - "
-                     "after a phished session this is how attackers stay in. Recorded as a step for attack chains."),
+                     "after a phished session this is how attackers stay in. Recorded; it comes up when it follows on from a suspicion."),
             occurred_at=when,
             fields={"User": who, "Device": device, **({linkify.DEVICE_ID_FIELD: device_id} if device_id else {}),
                     **({"Kind": kind} if kind else {}), **({"Registered from": address} if address else {})},

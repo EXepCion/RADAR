@@ -87,7 +87,7 @@ def test_the_first_scan_after_a_night_is_quick_and_the_night_is_read_in_the_scan
     scan, log, now = tenant(tmp_path, off_for_hours=20)
     ctx = scan()
     assert devices(ctx) == {"dev1", "dev2"}                       # the last six hours: at once
-    (start, end), = ctx.state.get(BACKLOG)                        # the hours before: owed
+    (start, end, _noted), = ctx.state.get(BACKLOG)                # the hours before: owed (and since when)
     assert abs(parse_time(start) - (now - timedelta(hours=20, minutes=20))) < timedelta(minutes=2)
     assert abs(parse_time(end) - (now - timedelta(hours=6))) < timedelta(minutes=2)
     ctx = scan()
@@ -95,7 +95,8 @@ def test_the_first_scan_after_a_night_is_quick_and_the_night_is_read_in_the_scan
     assert not ctx.state.get(BACKLOG)
     asked = len(log.asked)
     scan()
-    assert len(log.asked) == asked + 1                            # nothing owed any more: only the usual question
+    usual = log.asked[asked:]                                     # nothing owed any more: only the usual question(s)
+    assert usual and all(start > now - timedelta(hours=1) for start, _end, _pages in usual)
 
 
 def test_a_long_absence_is_read_in_portions_newest_first(tmp_path):
@@ -103,7 +104,7 @@ def test_a_long_absence_is_read_in_portions_newest_first(tmp_path):
     scan()
     ctx = scan()
     assert devices(ctx) == {"dev1", "dev2", "dev3", "dev4"}       # one page of two: the newest of what is owed
-    (start, end), = ctx.state.get(BACKLOG)
+    (start, end, _noted), = ctx.state.get(BACKLOG)
     assert abs(parse_time(end) - (now - timedelta(hours=12))) < timedelta(minutes=2)   # from there on next time
     ctx = scan()
     assert devices(ctx) == {"dev1", "dev2", "dev3", "dev4", "dev5"}
@@ -113,7 +114,7 @@ def test_a_long_absence_is_read_in_portions_newest_first(tmp_path):
 
 def test_how_far_back_is_read_has_a_limit_and_can_be_switched_off(tmp_path):
     scan, _log, now = tenant(tmp_path / "a", off_for_hours=24 * 20, non_interactive_backlog_days=2)
-    (start, _end), = scan().state.get(BACKLOG)
+    (start, _end, _noted), = scan().state.get(BACKLOG)
     assert abs(parse_time(start) - (now - timedelta(days=2))) < timedelta(minutes=2)
     scan, _log, now = tenant(tmp_path / "b", off_for_hours=20, non_interactive_backlog_days=0)
     ctx = scan()

@@ -254,7 +254,7 @@ class AccountView:
     member: str = ""
     facts: list[Fact] = field(default_factory=list)
     open_alerts: list[Any] = field(default_factory=list)
-    incidents: list[Any] = field(default_factory=list)
+    follows: dict[int, str] = field(default_factory=dict)   # open alert id -> what it follows on from (radar.ui.story)
     earlier_alerts: int = 0
     risk: int | None = None
     habits: list[Kind] = field(default_factory=list)
@@ -396,11 +396,11 @@ def _signin_lines(prompted: list[SignIn], failed: list[SignIn], runs: Iterable[t
     return lines
 
 
-def account_view(user_id: str, history: Any, accounts: Any, alerts: Sequence[Any], incidents: Sequence[Any], now: datetime,
+def account_view(user_id: str, history: Any, accounts: Any, alerts: Sequence[Any], now: datetime,
                  names: dict | None = None, days: int = DAYS, settings: dict | None = None) -> AccountView:
     """Everything stored about one account. ``names``: network numbers -> {"n": name} (the plugin's cache);
-    ``incidents``: the incidents of the alerts given (the caller groups them); ``settings``: the sign-in plugin's
-    (its offices and what it trusts - where the account's devices were is read with them, as the Live map does)."""
+    ``settings``: the sign-in plugin's (its offices and what it trusts - where the account's devices were is read with
+    them, as the Live map does). (What the open alerts follow on from, the caller adds: ``follows``.)"""
     info = accounts.get(user_id)
     start = now - timedelta(days=days)
     rows = history.query(start, now, user_id=user_id)
@@ -420,7 +420,6 @@ def account_view(user_id: str, history: Any, accounts: Any, alerts: Sequence[Any
     about = [a for a in alerts if upn and upn.lower() in {str(s).lower() for s in a.subjects}]
     view.open_alerts = sorted((a for a in about if a.status in OPEN), key=lambda a: (-int(a.severity), -a.score))
     view.earlier_alerts = len(about) - len(view.open_alerts)
-    view.incidents = [i for i in incidents if getattr(i, "open", False) and any(a in view.open_alerts for a in i.alerts)]
     view.risk, view.risk_level = _risk(view.open_alerts)
 
     # ---- the head
@@ -756,7 +755,7 @@ APP_FIELDS = ("Application", "App", "Applications", "Resource", "Targeted apps")
 GUESSED_WITHIN = timedelta(minutes=30)   # a success this soon after wrong passwords: the guessing may have worked
 
 
-def thing_view(kind: str, key: str, history: Any, accounts: Any, alerts: Sequence[Any], incidents: Sequence[Any], now: datetime,
+def thing_view(kind: str, key: str, history: Any, accounts: Any, alerts: Sequence[Any], now: datetime,
                names: dict | None = None, days: int = DAYS) -> AccountView:
     """Everything stored about a device (its id), an IP address, a network (its number), a country (its code) or an
     application (its name) - built like the page about an account: what it is, what is open, what it is seen with,
@@ -843,7 +842,6 @@ def thing_view(kind: str, key: str, history: Any, accounts: Any, alerts: Sequenc
         about = [a for a in alerts if about_app(a)]
     view.open_alerts = sorted((a for a in about if a.status in OPEN), key=lambda a: (-int(a.severity), -a.score))
     view.earlier_alerts = len(about) - len(view.open_alerts)
-    view.incidents = [i for i in incidents if getattr(i, "open", False) and any(a in view.open_alerts for a in i.alerts)]
     view.risk, view.risk_level = _risk(view.open_alerts)
     view.per_day = _per_day([(begin, n) for _r, begin, n in samples], now, days)
 

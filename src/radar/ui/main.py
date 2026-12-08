@@ -1,6 +1,6 @@
-"""The main window: incidents, ongoing attacks, alert history, reports and all settings in one place.
+"""The main window: search, ongoing attacks, alert history, reports and all settings in one place.
 
-A navigation rail on the left, one page on the right. The pages for incidents, attacks, history, offices, virtual
+A navigation rail on the left, one page on the right. The pages for attacks, history, offices, virtual
 desktops and the connection check are the same classes that used to be windows of their own, hosted here as pages
 (theme.Panel). The reminders, the details of an alert and the live map stay windows of their own: the rail's
 "Live map" entry and every "Open details" start them.
@@ -14,13 +14,12 @@ from __future__ import annotations
 from .. import timefmt
 import logging
 import tkinter as tk
-from datetime import datetime, timezone
 from tkinter import ttk
 from typing import TYPE_CHECKING, Any, Callable
 
 from PIL import ImageTk
 
-from .. import APP_DISPLAY_NAME, audio, buildinfo, incidents, paths, startup, updater
+from .. import APP_DISPLAY_NAME, audio, buildinfo, paths, startup, updater
 from .. import quiet as quiet_rules
 from ..plugin_api import Severity
 from . import icons, theme
@@ -38,8 +37,8 @@ if TYPE_CHECKING:  # pragma: no cover
 log = logging.getLogger(__name__)
 
 WIDTH, HEIGHT, RAIL, SUB = 1400, 820, 204, 186
-SECTIONS = [("search", "Search", "search"), ("incidents", "Incidents", "story"), ("attacks", "Ongoing attacks", "aim"),
-            ("history", "Alert history", "clock"), ("reports", "Reports", "report")]
+SECTIONS = [("search", "Search", "search"), ("attacks", "Ongoing attacks", "aim"), ("history", "Alert history", "clock"),
+            ("reports", "Reports", "report")]
 SETTINGS, MAP = "settings", "map"
 WELCOME = f"Welcome to {APP_DISPLAY_NAME}"
 SETUP_DONE = ("RADAR is set up and working. It keeps running in the notification area and shows a reminder when it finds "
@@ -315,7 +314,7 @@ class Rows:
 
 
 class MainWindow:
-    def __init__(self, root: tk.Tk, app: "App", page: str = "incidents", sub: str | None = None):
+    def __init__(self, root: tk.Tk, app: "App", page: str = "search", sub: str | None = None):
         self.app, self.root = app, root
         self._pages: dict[str, Any] = {}       # section -> the page object (it has .top or is a frame)
         self._frames: dict[str, tk.Misc] = {}  # section -> what is raised
@@ -438,7 +437,7 @@ class MainWindow:
         """Bring a section to the front (and, for the settings, one of its pages); built on first use. ``clicked``:
         the user chose it in the navigation (not the app, on its way to somewhere in it)."""
         if page not in self.nav.items or page == MAP or (self._setup_mode and page != SETTINGS):
-            page = SETTINGS if self._setup_mode else "incidents"
+            page = SETTINGS if self._setup_mode else "search"
         came_from = self.current
         self.nav.select(page)
         if page not in self._frames:
@@ -476,10 +475,6 @@ class MainWindow:
         if page == "search":
             from .search import SearchPage
             win = self._pages[page] = SearchPage(root, app, content)
-            return win.top
-        if page == "incidents":
-            from .incidents import IncidentsWindow
-            win = app._incidents = self._pages[page] = IncidentsWindow(root, app, parent=content)
             return win.top
         if page == "attacks":
             from .attacks import AttacksWindow
@@ -783,13 +778,6 @@ class MainWindow:
         if not self.exists():
             return
         app = self.app
-        try:
-            now = datetime.now(timezone.utc)
-            open_incidents = sum(1 for i in incidents.group(
-                app.alerts.since(now - incidents.timedelta(days=incidents.LOOKBACK_DAYS + 1)), now) if i.open)
-        except Exception:  # noqa: BLE001 - a badge must never be in the way
-            open_incidents = 0
-        self.nav.set_badge("incidents", open_incidents, "error")
         news = getattr(app, "report_news", None)  # the weekly report has other figures than last looked at
         self.nav.set_badge("reports", 0 if self.current == "reports" or news is None else news(), "news")
         self._attack_badge()
@@ -825,6 +813,8 @@ class MainWindow:
             return "warn", "Set-up not finished", SETUP_HINT
         if app.paused:
             return "warn", "Paused", "No scans until you resume"
+        if getattr(app.cfg, "defaults_only", False):  # (RADAR does not scan; its notice says why and what to do)
+            return "error", "Settings file cannot be read", "No scans until it can be read"
         if app._running:
             return "link", "Scanning", ", ".join(app.running_names())
         if app.auth.state == "required":
@@ -909,8 +899,9 @@ class MainWindow:
     def _destroyed(self, event: tk.Event) -> None:
         if event.widget is not self.top:
             return
+        self._icon = None  # (its own image goes now, on the Tk thread - not left to the cycle collector)
         app = self.app
-        for name, page in (("_incidents", "incidents"), ("_attacks_win", "attacks"), ("_history", "history")):
+        for name, page in (("_attacks_win", "attacks"), ("_history", "history")):
             if getattr(app, name, None) is self._pages.get(page):
                 setattr(app, name, None)
         if getattr(app, "_setup", None) is self._sub_objects.get("account"):

@@ -92,3 +92,15 @@ def _no_dialogs(monkeypatch):
 
     monkeypatch.setattr(App, "ask_companions", lambda self, extra, parent=None: False)
     yield
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _window_garbage_goes_on_the_main_thread():
+    """What the tests of one file left of their windows is collected here, on the main thread, before the next file
+    starts: a window object that Python happens to collect in another thread (a test's little web server, a scan
+    thread) hangs that thread and then ends the whole run - Tk wants to be left on the thread it was made on."""
+    import gc
+
+    gc.collect()
+    yield
+    gc.collect()

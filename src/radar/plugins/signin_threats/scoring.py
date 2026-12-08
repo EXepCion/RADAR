@@ -6,6 +6,7 @@ Score -> severity: <25 Info (logged, no pop-up), <45 Low, <70 Medium, >=70 High.
 """
 from __future__ import annotations
 
+import bisect
 import ipaddress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -191,7 +192,7 @@ class Assessor:
         """Devices that are the account's own: in use for long enough AND seen where the account is otherwise
         (see _vouched) - a device registered through a datacenter and only ever used from there stays a stranger."""
         def find() -> set[str]:
-            aged = self.rc.history.user_devices(s.user_id, self.familiar_before(s))
+            aged = self.rc.profile(s.user_id).devices(self.familiar_before(s))
             return {d for d in aged if self._vouched(s.user_id, d, s.created)}
         return self._cached(("udev", s.user_id, s.created), find)
 
@@ -200,16 +201,16 @@ class Assessor:
         knew before the device appeared, or on one an older device of the account uses. The first devices of an
         account need nobody: there is nothing older to compare them with. Nor does a device that has been in use
         for weeks (UNVOUCHED_AFTER_DAYS)."""
-        h = self.rc.history
-        first = h.first_use(user_id, "device", device_id)
+        profile = self.rc.profile(user_id)
+        first = profile.first_use("device", device_id)
         if first is None:
             return False
-        began = h.user_first_seen(user_id)
+        began = profile.first_seen()
         before_it = first - self.familiar_after
         if began is None or began > before_it or first <= at - self.unvouched_after:
             return True
         runs = self.rc.runs(user_id)
-        older = h.user_devices(user_id, before_it)
+        older = profile.devices(before_it)
         mine, others = set(), set()
         for o, begin, _end, _n in runs:
             if begin >= at:
@@ -221,7 +222,7 @@ class Assessor:
             elif o.device_id in older:
                 others.add(o.asn)
         mine.discard(None)
-        return bool(mine & (h.user_asns(user_id, before_it) | others))
+        return bool(mine & (profile.asns(before_it) | others))
 
     def asns(self, s: SignIn) -> set[int]:
         """Networks that are the account's own: in use for long enough, or new but used by a device that is the
@@ -231,9 +232,9 @@ class Assessor:
         place is not the person's (machines.py: a virtual machine in a cloud, a remote desktop): only the account's
         other use of such a network counts."""
         def find() -> set[int]:
-            h, cut = self.rc.history, self.familiar_before(s)
+            cut = self.familiar_before(s)
             machines = self.rc.machines.networks(s.user_id)
-            aged = {asn for asn in h.user_asns(s.user_id, cut)
+            aged = {asn for asn in self.rc.profile(s.user_id).asns(cut)
                     if asn not in machines or (machines[asn][0] is not None and machines[asn][0] < cut)}
             devices = self.devices(s)
             own, strangers = set(), set()
@@ -256,7 +257,7 @@ class Assessor:
             if s.asn in machines:
                 first, n = machines[s.asn]
                 return (first, n) if first is not None else None
-            return self.rc.history.user_network_stats(s.user_id, s.asn)
+            return self.rc.profile(s.user_id).network_stats(s.asn)
         return self._cached(("ustat", s.user_id, s.asn), find)
 
     def colleagues(self, s: SignIn, net: tuple[str, str] | None) -> int:
@@ -264,11 +265,15 @@ class Assessor:
         only on a machine there (machines.Machines.colleagues)."""
         from .machines import CLOUD_CATEGORIES
 
-        def find() -> int:
-            if net and net[1].lower() in CLOUD_CATEGORIES:
-                return self.rc.machines.colleagues(s.asn, s.created, s.user_id)
-            return self.rc.history.asn_user_count(s.asn, s.created, s.user_id)
-        return self._cached(("asnp", s.asn, s.user_id), find)
+        def firsts() -> tuple[dict[str, float], list[float]]:
+            first = self.rc.history.asn_first_uses(s.asn)
+            return first, sorted(first.values())
+        # The count as of the sign-in's time, from one read per network (not one per sign-in): the accounts that
+        # first used it before then, less the account itself and - on a cloud network - those only on a machine there.
+        first, times = self._cached(("asnf", s.asn), firsts)
+        at = s.created.timestamp()
+        apart = {s.user_id} | (self.rc.machines.only_machines(s.asn) if net and net[1].lower() in CLOUD_CATEGORIES else set())
+        return bisect.bisect_left(times, at) - sum(1 for u in apart if first.get(u, at) < at)
 
     def known_device(self, s: SignIn) -> bool:
         return bool(s.device_id) and s.device_id in self.devices(s)
@@ -278,7 +283,7 @@ class Assessor:
         familiar_before(s): the user's usual ones at the time of ``s``. (Whose phone approved, not who holds the
         session: behind a phishing proxy the person approves too.)"""
         cut = before or self.familiar_before(s)
-        return self._cached(("umfadev", s.user_id, cut), lambda: self.rc.history.user_profile(s.user_id, "mfadev", cut))
+        return self._cached(("umfadev", s.user_id, cut), lambda: self.rc.profile(s.user_id).values("mfadev", cut))
 
     # ----------------------------------------- what ties a sign-in to the account
     def own_place(self, s: SignIn, before: datetime | None = None) -> str:
@@ -313,15 +318,15 @@ class Assessor:
 
     def _subnet_first_use(self, user_id: str, net: str) -> datetime | None:
         """When the account first used an address in ``net`` (the 30-day profile); None: never."""
-        h = self.rc.history
+        profile = self.rc.profile(user_id)
 
         def by_subnet() -> dict[str, list[str]]:
             out: dict[str, list[str]] = {}
-            for ip in h.user_profile(user_id, "ip", _FOREVER):
+            for ip in profile.values("ip", _FOREVER):
                 out.setdefault(subnet(ip), []).append(ip)
             return out
         ips = self._cached(("uipnets", user_id), by_subnet).get(net, ())
-        return min((t for t in (h.first_use(user_id, "ip", ip) for ip in ips) if t is not None), default=None)
+        return min((t for t in (profile.first_use("ip", ip) for ip in ips) if t is not None), default=None)
 
     def _subnet_devices(self, user_id: str) -> dict[str, list]:
         """The account's devices with an identity per /24 (/64) they were active in: (first sign-in of the run, begin,
@@ -387,7 +392,8 @@ class Assessor:
                             + (" (what the rating is made of: not counted again)" if in_rating else "")))
         anonymous = (net is not None and net[1] != "cloud") or "anonymizedipaddress" in events
         if anonymous and s.user_id and not (acct and acct.mfa_excluded):  # no excuses for password-only accounts
-            vpn_days = self._cached(("vdays", s.user_id, s.created.date()), lambda: h.user_anon_days(s.user_id, s.created))
+            vpn_days = self._cached(("vdays", s.user_id, s.created.date()),
+                                    lambda: rc.profile(s.user_id).anon_days(s.created))
             if vpn_days >= HABIT_MIN_VPN_DAYS:
                 text = f"User regularly signs in through VPNs ({vpn_days} earlier days in 30)"
                 f.append(Factor(-10, text) if tied() else Factor(
@@ -439,7 +445,7 @@ class Assessor:
             if s.corp_device:
                 f.append(Factor(-15, f"Company-managed device ({', '.join(p for p in (s.trust_type, 'compliant' if s.compliant else '') if p)})"))
             elif not known:
-                first = h.first_use(s.user_id, "device", s.device_id) if s.user_id else None
+                first = rc.profile(s.user_id).first_use("device", s.device_id) if s.user_id else None
                 if first and first < self.familiar_before(s):  # old enough, but nothing else speaks for it
                     f.append(Factor(5, f"Device in use since {timefmt.stamp(first)} ({s.trust_type or 'unmanaged'}), but "
                                        "only on networks the account does not otherwise use: nothing vouches for it"))
@@ -450,7 +456,7 @@ class Assessor:
                     f.append(Factor(5, f"Device not seen before for this user ({s.trust_type or 'unmanaged'})"))
         elif "device_identity" not in covers:
             # (whether the account has registered devices at all: any device counts, however new)
-            usual_devices = self._cached(("anydev", s.user_id, s.created), lambda: h.user_devices(s.user_id, s.created))
+            usual_devices = self._cached(("anydev", s.user_id, s.created), lambda: rc.profile(s.user_id).devices(s.created))
             if usual_devices:
                 f.append(Factor(10, "No device identity although the user normally signs in with registered devices"))
             elif acct and acct.mfa_excluded:
@@ -460,7 +466,7 @@ class Assessor:
         if s.client and not (s.device_id and s.corp_device) and "client" not in covers:
             # unmanaged devices: the same OS + browser family the user already used is a weak "same person" signal
             clients = self._cached(("ucli", s.user_id, s.created),
-                                   lambda: h.user_clients(s.user_id, self.familiar_before(s)))
+                                   lambda: rc.profile(s.user_id).clients(self.familiar_before(s)))
             if s.client in clients:
                 text = f"Known client of the user ({s.client.replace('|', ', ')})"
                 f.append(Factor(-10, text) if tied() else Factor(

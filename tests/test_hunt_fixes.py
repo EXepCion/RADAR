@@ -192,11 +192,12 @@ def test_a_settings_file_without_its_plugins_section_does_not_switch_scanning_of
 def test_sign_ins_the_page_limit_left_unread_are_read_by_the_next_scan(tmp_path):
     now = datetime.now(timezone.utc)
     server = Signins([by_hand(i, now - timedelta(minutes=m)) for i, m in enumerate((10, 20, 60, 70, 150, 170), start=1)])
-    pm, scan = scanner(tmp_path, server, event_types=["interactiveUser"], max_pages_per_run=2)
+    # (in one stream: one listing, the newest first - in time slices, see test_download_bounds)
+    pm, scan = scanner(tmp_path, server, event_types=["interactiveUser"], max_pages_per_run=2, download_streams=1)
     pm.build_context(PLUGIN).state.set("checkpoint:interactiveUser", (now - timedelta(hours=3)).isoformat())
     ctx = scan()
     assert stored(ctx)[0] == {"int1", "int2", "int3", "int4"}     # two pages: the newest
-    (start, end), = ctx.state.get("backlog:interactiveUser")       # what lies before them is owed
+    (start, end, _noted), = ctx.state.get("backlog:interactiveUser")   # what lies before them is owed
     assert abs(parse_time(end) - (now - timedelta(minutes=70))) < timedelta(minutes=1)
     assert parse_time(start) <= now - timedelta(hours=3, minutes=59)
     ctx = scan()
@@ -649,7 +650,7 @@ def test_a_fresh_account_sync_is_used_even_when_it_cannot_be_saved(tmp_path, mon
 
 
 # ======================================================== RADAR's own notices are "core", not "system"
-def test_radars_own_notices_are_never_part_of_an_incident_nor_switched_off():
+def test_radars_own_notices_are_never_a_step_of_a_story_nor_switched_off():
     center = AlertCenter(Store(":memory:"))
     now = datetime.now(timezone.utc)
     center.ingest(PLUGIN, [Finding(key=f"a{i}", title=f"Alert {i}: alice@contoso.com", severity=Severity.MEDIUM, score=50,
@@ -657,9 +658,9 @@ def test_radars_own_notices_are_never_part_of_an_incident_nor_switched_off():
                            for i in (1, 2)])
     center.ingest(SYSTEM_PLUGIN, [Finding(key=f"{SYSTEM_PLUGIN}:h{i}", title="RADAR needs attention", severity=Severity.MEDIUM,
                                           rule_id="health", occurred_at=now, fields={"User": "alice@contoso.com"}) for i in (1, 2)])
-    from radar import incidents
+    from radar import ties
 
-    found = incidents.group(center.since(now - timedelta(days=31)), now)
-    assert len(found) == 1 and not any(a.rule_id == "health" for a in found[0].alerts)
+    stored = center.since(now - timedelta(days=31))
+    assert sorted(a.rule_id for a in stored if ties.is_step(a)) == ["new_country", "new_country"]   # not the notices
     notice = SimpleNamespace(plugin_id=SYSTEM_PLUGIN, rule_id="health", subjects=["alice@contoso.com"], signal="")
     assert quiet.choices(notice) == []

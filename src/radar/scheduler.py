@@ -113,4 +113,10 @@ class Scheduler(threading.Thread):
                 except Exception:
                     log.exception("Scan callback failed")
             interval = pm.interval_seconds(pid)
-            self._due[pid] = time.monotonic() + (interval if ok else min(interval, RETRY_AFTER_FAILURE))
+            if ok and pm.again(pid):
+                # it has more to do right away (a backlog judged in portions): due at once, and the loop does not
+                # wait for the next tick
+                self._due[pid] = 0.0
+                self._wake.set()
+            else:
+                self._due[pid] = time.monotonic() + (interval if ok else min(interval, RETRY_AFTER_FAILURE))

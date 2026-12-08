@@ -23,6 +23,10 @@ def _q(value: str) -> str:
     return value.replace("'", "''")
 
 
+class SeveralNamed(LookupError):
+    """More than one directory object carries the name looked up: which one is meant is not known."""
+
+
 class Resolver:
     def __init__(self, graph_factory: Callable[[], Any]):
         self._graph_factory = graph_factory
@@ -49,6 +53,12 @@ class Resolver:
             self._cache[key] = info
         return info
 
+    def apps_named(self, name: str) -> list[str]:
+        """The ids of the applications (service principals) that carry this display name now - at most five, asked
+        afresh every time (not cached: the directory changes). Raises when the directory cannot be asked."""
+        found = self._found("/v1.0/servicePrincipals", f"displayName eq '{_q(name.strip())}'", "id")
+        return [str(o.get("id") or "").lower() for o in found if o.get("id")]
+
     # ------------------------------------------------------------ helpers
     def _get(self, path: str, params: dict | None = None) -> dict | None:
         try:
@@ -58,12 +68,15 @@ class Resolver:
                 return None
             raise
 
-    def _first(self, path: str, flt: str, select: str = "") -> dict | None:
+    def _found(self, path: str, flt: str, select: str = "") -> list[dict]:
         params = {"$filter": flt, "$top": "5"}
         if select:
             params["$select"] = select
         data = self._get(path, params)
-        values = (data or {}).get("value") or []
+        return (data or {}).get("value") or []
+
+    def _first(self, path: str, flt: str, select: str = "") -> dict | None:
+        values = self._found(path, flt, select)
         return values[0] if values else None
 
     # -------------------------------------------------------------- kinds
@@ -91,7 +104,12 @@ class Resolver:
             obj = (self._first("/v1.0/servicePrincipals", f"appId eq '{value}'", SP_SELECT)
                    or self._get(f"/v1.0/servicePrincipals/{value}", {"$select": SP_SELECT}))
         else:
-            obj = self._first("/v1.0/servicePrincipals", f"displayName eq '{_q(value)}'", SP_SELECT)
+            # an application is its id: by its name alone, of several (in no defined order) none is opened
+            found = self._found("/v1.0/servicePrincipals", f"displayName eq '{_q(value)}'", SP_SELECT)
+            if len(found) > 1:
+                raise SeveralNamed("more than one application in this directory has this name; the alert does not "
+                                   "say which one it is about")
+            obj = found[0] if found else None
         return self._app_info(obj) if obj else None
 
     def _app_info(self, obj: dict) -> dict:

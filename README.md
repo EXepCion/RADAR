@@ -41,10 +41,11 @@ you have an idea for a check, please [open an issue](https://github.com/EXepCion
   What turned up moments ago does not vouch for what follows it: a device registered a minute ago is not a known
   device.
   Low scores are only logged; from *Low* on a reminder pops up.
-- **Connects findings**: steps that together look like an account takeover become one "possible attack chain" -
-  also across accounts, when they share an attacker's address or one suspected account acts on another. An
-  address that one finding proves to be an attacker's counts against every other sign-in from it, for any
-  account. Alerts that belong together are shown as one *incident*.
+- **Connects findings**: an alert that follows on from an earlier one - the same sign-in session, the same new
+  address, the device or app secret added before, a known attacker's address, or a step within a day of one that
+  showed the password is known - says so, is rated higher, and its details tell the story from the first step.
+  Only such proof ties two alerts, never the same account and a close time alone. An address that one finding
+  proves to be an attacker's counts against every later sign-in from it, for any account.
   What was done about an account - sessions revoked, password reset, account disabled, a registered device
   removed again - is linked to the alerts it answers and lowers their risk; if successful sign-ins continue
   afterwards, the risk goes up instead.
@@ -149,34 +150,39 @@ else is in the RADAR window (*Open RADAR*), under *Settings*:
    activity* is switched on there (Entra ID > Authentication methods > Settings). The connection check tells you,
    and the rule's line says when it is inactive.
 4. **Settings > Advanced > Edit settings file** - everything else (thresholds, allowed countries, break-glass
-   accounts, accounts pinned to fixed addresses, retention times). Changes apply when the file is saved.
+   accounts, accounts pinned to fixed addresses, retention times). Changes apply when the file is saved. A file RADAR cannot read (a slip in the JSON) is left
+   as it is: a reminder names the error, and RADAR does not scan on default settings until the file is corrected
+   or you choose *Start with the default settings* (the file is then kept beside the new one). The tenant
+   your stored data belongs to is kept with the data, so that does not open it to another tenant.
 
 The icon is green when all is quiet, red with open reminders, yellow when sign-in is needed or the last scan
 failed, blue while scanning, grey while paused.
 
 ## The windows
 
-The **RADAR window** has a navigation on the left - *Incidents*, *Ongoing attacks*, *Alert history*, *Reports*,
-*Live map* - and *Settings* at the bottom; its lower left corner shows what RADAR is doing and who it is signed in
-as. The reminders, the details of an alert and the live map are windows of their own.
+The **RADAR window** has a navigation on the left - *Search*, *Ongoing attacks*, *Alert history*, *Reports*,
+*Live map* - and *Settings* at the bottom; it opens on *Search*. Its lower left corner shows what RADAR is doing and
+who it is signed in as. The reminders, the details of an alert and the live map are windows of their own.
 
 - **Reminders** - comes up when a new alert arrives, flashes until you touch it, plays a sound on the default
-  playback device unless that device is muted. *Open item* shows the details: what happened, the risk assessment
-  factor by factor, the evidence rows, the recommended action and links into the Entra admin center. *Dismiss* and
-  *Snooze* hide a reminder; it returns by itself if it gets worse. *Don't remind again* switches the reminders of
-  that kind off for the account or application the alert is about, for 30 days, 90 days or a year: what matches is
-  still judged and kept in the alert history, anything worse than the alert it was made from still comes, and
-  *Settings > Reminders* lists what is switched off, with *Remind me again*. Alerts that belong to one incident are one
-  row there: opened, snoozed and dismissed as one.
+  playback device unless that device is muted. One row is one decision: an alert stands for the open alerts it
+  follows on from and for the earlier open alerts of the same rule about the same account. Under its title, up to
+  two lines say what it follows on from (*follows on from "Sign-in through a phishing proxy…", 07.12. 09:14 UTC+1*)
+  and whether the same came before (*repeated: 3rd time since 02.12. · earlier ones dismissed, last 05.12. · same
+  device as before*). The tray menu counts these rows. *Open item* shows the details: on top, for an alert that is
+  part of a story, its steps oldest first - also when you open the first step - with what ties each to the one
+  before and what was done about the accounts since; then what happened, the risk assessment factor by factor, the
+  evidence rows, the recommended action and links into the Entra admin center. *Dismiss* and *Snooze* hide a
+  reminder, together with what its row stands for (what you dismissed before stays as it was); it returns by itself
+  if it gets worse - also when it turns out to follow on from an earlier step. *Don't remind again* switches the
+  reminders of that kind off for the account or application the alert is about, for 30 days, 90 days or a year:
+  what matches is still judged and kept in the alert history, anything worse than the alert it was made from still
+  comes, and *Settings > Reminders* lists what is switched off, with *Remind me again*. What the row stands for is
+  dismissed with it; the rules of those alerts stay on.
 - **Search** - one field that finds accounts, devices, IP addresses, networks, countries, applications, sign-ins and
-  alerts in what RADAR has stored. A hit opens its page: for an account who it is, what is open right now, its
-  habits, what stands out, where its devices were in the last days (*Movement*) and one timeline of sign-ins,
-  changes and alerts.
-- **Incidents** - alerts that belong to one story (the same account or the same attacker address, within days),
-  the most urgent first. For the chosen one: how far along an attack it is and when each stage was reached, which
-  accounts and addresses are involved, what was already done, its strongest finding, what to do, and its alerts
-  in order. A double-click opens the incident in a window of its own, with the risk assessment of each alert; its
-  open reminders are snoozed or dismissed together.
+  alerts in what RADAR has stored. A hit opens its page: for an account who it is, what is open right now (each
+  open alert with what it follows on from), its habits, what stands out, where its devices were in the last days
+  (*Movement*) and one timeline of sign-ins, changes and alerts.
 - **Alert history** - every alert RADAR still keeps (90 days), with filters and a search box. *Reactivate* brings a
   dismissed alert back.
 - **Ongoing attacks** - password guessing, known passwords, stolen sessions and the attacking addresses, computed
@@ -197,7 +203,7 @@ All of it is in `%LOCALAPPDATA%\RADAR`, in your own user profile:
 | Sign-ins made by hand (who, when, from where, which device and app, result) | 30 days |
 | Background sign-ins | 3 hours; after that only which device was active from which address, and when |
 | Account list of the tenant (state, roles, MFA registration, licences) | refreshed about twice a day |
-| Alerts with their evidence | dismissed or muted ones: 90 days after they were last seen; open ones until you deal with them |
+| Alerts with their evidence | dismissed or muted ones: 90 days after they were last seen, but not while an open alert stands on them (its earlier steps, the responses to it); open ones until you deal with them |
 | Account events for the live map | 7 days |
 | Your settings, a log file, and the sign-in token (encrypted with Windows DPAPI for your account) | until you remove them |
 
@@ -290,10 +296,21 @@ In the packaged program a plugin can use the Python standard library modules and
 
 RADAR only reads while it runs. After a night or a weekend the first scan reads the sign-ins made by hand of the
 whole time and the background sign-ins of the last 6 hours, so that it is quick; the scans after it read the
-background sign-ins of the time before, newest first, up to 7 days back (`non_interactive_backlog_days`,
+background and application sign-ins of the time before, newest first, up to 7 days back (`non_interactive_backlog_days`,
 `backlog_pages_per_run`). What is found then is reported then - hours after it happened. A PC that stays on, or a
 small always-on machine, is the way to hear of it at the time. While there is no connection to Microsoft, RADAR
-says so and tries again.
+says so and tries again. All reading in a scan has four minutes (`download_seconds_per_scan`): sign-ins made by
+hand that are not read by then are read by the scans after it, as far back as RADAR keeps them.
+
+A backlog is judged in portions of 50,000 sign-ins (`judge_per_scan`), one scan after the other without a pause.
+No check may hold a scan up: each has 60 seconds (`rule_timeout_seconds`); one that is not done is stopped, tried
+once more by the next scan, and after that the scan goes on without it and a reminder says which check, and why.
+A scan that has been running for 30 minutes (`general.scan_warn_minutes`) is reported with what it is doing.
+Reading from Microsoft goes in three time slices at once (`download_streams`) and has four minutes per scan
+(`download_seconds_per_scan`); what is not read by then is read by the scans after it, and when RADAR is still
+behind after six hours (`behind_warn_hours`) a reminder says what is not read yet.
+The first scan after this update upgrades the sign-in history once (a second or two; about half a minute for
+3,000 accounts).
 
 ## Diagnostics
 
@@ -308,6 +325,8 @@ $py = "$env:LOCALAPPDATA\Programs\RADAR\venv\Scripts\python.exe"
 & $py -m radar --scan-once     # run the enabled functions once in a temporary folder and print what they find
 & $py -m radar --rescore       # re-assess open reminders after changing settings
 ```
+
+While the settings file cannot be read, each of the three says so and does nothing.
 
 ## Development
 

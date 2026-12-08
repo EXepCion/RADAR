@@ -3,10 +3,8 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 
-from radar import chains
-from radar.alerts import AlertCenter
 from radar.config import ConfigManager
-from radar.plugin_api import Finding, Severity
+from radar.plugin_api import Severity
 from radar.plugin_manager import PluginManager
 from radar.plugins.signin_threats import apps
 from radar.plugins.signin_threats.apps import AppSignIn, AppStore, app_findings
@@ -141,21 +139,6 @@ def test_member_added_to_group_excluded_from_any_ca_policy(tmp_path):
     f = next(f for f in run_audit(tmp_path, [add], [policy]) if f.rule_id == "mfa_exclusion_change")
     assert f.score == 60 and f.fields["Excluded from"] == "Block outside EU"
     assert f.title == "Added to CA exclusion group Travel exceptions: eve@contoso.com"
-
-
-def test_revoked_sessions_mark_a_chain_as_handled():
-    ac = AlertCenter(Store(":memory:"))
-    when = datetime.now(timezone.utc)
-    ac.ingest("signin_threats", [
-        Finding(key="pwok", rule_id="password_not_completed", severity=Severity.MEDIUM, score=60,
-                title="pw", occurred_at=when - timedelta(days=2), fields={"User": "eve@contoso.com"}),
-        Finding(key="mfa", rule_id="mfa_change", severity=Severity.LOW, score=30, title="mfa",
-                occurred_at=when - timedelta(days=1), fields={"User": "eve@contoso.com"})])
-    ac.ingest("directory_audit", [Finding(key="rev", rule_id="session_revocations", severity=Severity.INFO, score=0,
-                                          signal="sessions_revoked", subjects=["eve@contoso.com"], title="revoked",
-                                          occurred_at=when - timedelta(hours=2))])
-    f = chains.chain_findings(ac.since(when - timedelta(days=10)), when)[0]
-    assert "Sessions revoked" in f.fields and any("handled" in r for _, r in f.factors) and f.score == 69 - 15
 
 
 def test_app_select_fields_cover_the_model():
